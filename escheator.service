@@ -1,0 +1,27 @@
+[Unit]
+Description=Escheator read-only SELinux grant observation PoC
+After=local-fs.target
+ConditionPathExists=/sys/fs/selinux/enforce
+
+[Service]
+Type=simple
+ExecStart=/opt/escheator/.venv/bin/python /opt/escheator/escheator.py --live --config /etc/escheator/escheator.toml --state-dir /var/lib/escheator
+StateDirectory=escheator
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=60
+TimeoutStopSec=30
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+# No policy modifications. Collector capabilities are installation-specific.
+# Default root context is intentional for the lab PoC, not final hardening.
+# ProtectSystem=strict avoids ordinary writes to system directories.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

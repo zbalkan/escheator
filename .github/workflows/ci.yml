@@ -1,0 +1,77 @@
+name: Fedora-family CI
+
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - '.gitignore'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - '.gitignore'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Fedora 44
+            image: fedora:44
+          - name: CentOS Stream 9
+            image: quay.io/centos/centos:stream9
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install distribution dependencies
+        run: dnf -y --setopt=install_weak_deps=False install git python3 python3-pip python3-setools setools-console selinux-policy-targeted systemd
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare isolated Python environment
+        run: |
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -c 'import sys, duckdb, setools; print(sys.version, duckdb.__version__, setools.__version__)'
+          rpm -q python3-setools setools-console selinux-policy-targeted systemd
+      - name: Syntax and existing PoC tests
+        run: |
+          .venv/bin/python -m compileall -q escheator.py test_escheator.py test_functional.py test_fedora_policy.py
+          .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator
+      - name: Expanded unit and CLI functionality tests
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_functional
+      - name: Real distribution policy (offline)
+        run: |
+          export ESCHEATOR_TEST_POLICY
+          ESCHEATOR_TEST_POLICY="$(find /etc/selinux/targeted/policy -maxdepth 1 -type f -name 'policy.*' -print | sort -V | tail -n 1)"
+          test -n "$ESCHEATOR_TEST_POLICY"
+          test -r "$ESCHEATOR_TEST_POLICY"
+          echo "Testing installed policy: $ESCHEATOR_TEST_POLICY"
+          .venv/bin/python -W error::ResourceWarning -m unittest -v test_fedora_policy
+      - name: Verify systemd unit syntax
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          sed "s@/opt/escheator/.venv/bin/python@$PWD/.venv/bin/python@" escheator.service > "$tmp/escheator.service"
+          systemd-analyze verify "$tmp/escheator.service"
+      - name: Record qualification boundary
+        run: |
+          echo '### Qualification' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Unit, real DuckDB, CLI, simulated observer and packaged binary policy tests. Systemd syntax only. Host SELinux enforcement and live Inspektor Gadget are not exercised in this unprivileged container.' >> "$GITHUB_STEP_SUMMARY"

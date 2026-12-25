@@ -1,0 +1,160 @@
+# Escheator v0.1 — first proof of concept
+
+**Usage-driven Linux security policy maintenance. Use it or lose it.**
+
+Status: experimental, read-only, scoped RHEL PoC. No policy modification or qualified dormancy claim.
+
+## Purpose
+
+This implementation builds on the agreed Escheat taxonomy. A grant is the tuple (source type, target type, object class, permission). Observed activity removes it from the candidate set for the current retention cycle. After the countdown completes, remaining candidates are listed for review and all grants enter a new cycle. Grant identity is immutable, represented by a Python NamedTuple; the inventory and retention state are persisted in DuckDB.
+
+The existing Inspektor Gadget `trace_selinux` image reports audited AVC decisions. It does **not** establish comprehensive positive authorisation coverage. Escheator therefore reports **not_observed**, never confirmed dormant. No automatic or manual escheatment actions are implemented. The previously delivered RHEL P0 Experiment Kit remains the prerequisite and laboratory qualification workflow.
+
+The initial source-type scope is deliberately explicit: expanding all RHEL policy attributes into ordinary concrete grants can consume excessive memory. The example uses `sshd_t`; change it to a concrete, approved domain on your test host. The inventory includes enabled ordinary type-enforcement allow tuples, not proof that all full-context requests are effectively allowed. Extended permissions, userspace object-manager coverage, MLS/MCS and other constraints, policy provenance and generalised revocation are outside v0.1. No universal grant inventory or dormant verdict is claimed.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A["Running SELinux policy"] --> B["SETools inventory"]
+    C["Inspektor Gadget trace_selinux"] --> D["Positive audited grant decoder"]
+    B --> E["Escheator candidate dictionary"]
+    D --> E
+    F["libselinux policy state"] --> E
+    E -->|Batch checkpoints| G[("DuckDB")]
+    G --> H["Retention countdown and review"]
+    H --> I["journald and summary.json"]
+```
+
+One process owns the database. A full, deduplicated scoped inventory remains durable. Pending grants are keyed by identity, mapped to persistent integer IDs; first observations remove candidates in expected O(1) time and stage only dirty IDs. Frequently repeated events do not produce additional database modifications. Dirty IDs and daily countdown transitions are committed atomically. The complete pending set is renewed at cycle completion. DuckDB's vectorised scans support periodic summaries; no per-event SQL, sliding window or per-grant timestamp exists.
+
+### Retention semantics
+
+One cohort shares the configured number of days. A day is 24 elapsed monotonic hours of the *running audit-only observer*, excluding a suspended machine's monotonic clock pause. There is no calendar catch-up. The process must remain running for a complete day before subtracting one; malformed/schema-mismatched input invalidates the partial day. A restart discards the partial day, preserves completed days and records a gap if the policy/collector generation is unchanged. For a changed generation, the inventory and cycle restart and the old review is cleared. Even a gap-free cycle does not qualify coverage: the existing Gadget's input is audited-only and there is no verified kernel loss indicator or readiness handshake. The countdown therefore measures operational observation days, not proven absence of activity.
+
+Policy-generation identity includes current policy hash, Boolean state, policyload counter, boot ID, configured subject scope, local collector identity and application version. Endpoint checks are deliberately conservative. Transient state changes not represented by the sampled indicators, collector loss and buffering cannot be ruled out. On detected state drift or collector failure the process stops; uncommitted observations are discarded, and the next start requalifies its inventory.
+
+Reports retain the count and up to 100 example pending grants from the last completed cycle, in addition to the complete last review IDs in DuckDB. Only the latest cycle is retained. The report is replaced atomically. Audit event records, paths, PIDs and stacks are not retained. The positive decoder requires resolved permission names, consistent bitmasks, successful result, no denied bits and non-truncated full contexts. Schema drift is rejected, not silently mapped.
+
+## 1. Laboratory prerequisites
+
+- RHEL with SELinux enforcing, Python 3.9+ (design target; runtime locally tested on Python 3.12).
+- OS-compatible SETools and libselinux Python/library packages, `getsebool`, existing trusted `ig` binary, existing reviewed local `trace_selinux` image visible to the root service.
+- DuckDB Python package 1.4 or later within the 1.x series; Python 3.9/3.10 also needs tomli. Install only in a dedicated virtual environment and use your approved package source. The tool does not install packages, pull gadget images or loosen kernel settings.
+- Root (or a separately qualified privileged service context), since the PoC runs an observer which may need privileged kernel instrumentation. Keep the system's normal enforcing mode, default audit configuration, gadget signature checks and kernel protections unchanged.
+
+First run the separate RHEL P0 Experiment Kit. Capture and review its evidence before enabling Escheator against a host workload. Do not run full SELinux regression suites or change policy on production systems for the sake of this experiment.
+
+### Local installation for testing
+
+Extract the ZIP into a trusted directory. Use a RHEL Python interpreter that can import the distro SETools bindings. For example, from the extracted directory:
+
+```sh
+python3 -m venv --system-site-packages .venv
+```
+
+```sh
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+Check dependencies:
+
+```sh
+.venv/bin/python -c 'import duckdb, setools; print(duckdb.__version__, setools.__version__)'
+```
+
+Use the distribution's supported SETools packages if the import fails. The application does not install it or replace system libraries. Pin the exact versions you have qualified for production; requirements.txt is for the initial experiment.
+
+### Synthetic demonstration (no SELinux or root required)
+
+```sh
+.venv/bin/python escheator.py --demo --state-dir ./demo-state
+```
+
+The example contains read, write and getattr, observes read twice, and advances two synthetic days. The report must show 3 inventory grants, 2 not-observed candidates in the completed cycle, 3 pending grants in the new cycle, and 0 confirmed dormant. The synthetic and live database paths are explicitly separated.
+
+Run the included tests:
+
+```sh
+.venv/bin/python -m unittest -v
+```
+
+### RHEL foreground experiment
+
+Edit `escheator.toml`, select one or a few concrete approved subject types, and set a retention period. Keep max_grants bounded and start with a single domain. Select a reviewed, preferably immutable local gadget reference. The runner verifies required local/no-auto-mount options and attempts local metadata inspection; the preflight stops if this is unsupported.
+
+```sh
+sudo .venv/bin/python escheator.py --live --config escheator.toml --state-dir /var/lib/escheator-lab
+```
+
+This process runs until interrupted. It prints a JSON health summary after each checkpoint. A lab result can be useful before a full retention cycle expires: inspect inventory_count, observed_count, pending_count, malformed record count and coverage state.
+
+If the prerequisites fail, the service exits nonzero and the state directory's summary records a preflight/interruption status. Do not bypass the host controls to make the experiment pass. Use the existing P0 kit for more detailed compatibility diagnostics. A missing readiness signal, silence or zero events is not a successful coverage qualification.
+
+### systemd deployment (after the foreground experiment is qualified)
+
+An example unit is included. Stage the reviewed code and dependencies in an administrator-owned, non-writable executable directory such as /opt/escheator, create its virtual environment there using the same interpreter, install the reviewed configuration at /etc/escheator/escheator.toml, and place the unit at /etc/systemd/system/escheator.service. The installed files, interpreter and unit must be root-owned and not writable by the service's untrusted users. The unit defaults to root for the lab and applies basic systemd restrictions; these restrictions may be incompatible with a particular Gadget local image store or runtime. Qualify the exact unit on your lab host; if it fails, report the failure rather than disabling SELinux or changing security settings. A production-ready least-privilege service policy is deferred.
+
+Run these separate commands after staging and administrator review:
+
+```sh
+sudo systemctl daemon-reload
+```
+
+```sh
+sudo systemctl start escheator.service
+```
+
+```sh
+sudo journalctl -u escheator.service -n 50 --no-pager
+```
+
+Do not enable the service at boot until the approved pilot is stable. Roll back simply by stopping the service; there are no Escheator policy changes to revert.
+
+```sh
+sudo systemctl stop escheator.service
+```
+
+## 2. Evidence package
+
+From the same directory containing the application (or use the installed interpreter and script), generate a single dated ZIP of the last atomic report while the service is running:
+
+```sh
+sudo .venv/bin/python escheator.py --state-dir /var/lib/escheator --evidence .
+```
+
+For the foreground experiment use /var/lib/escheator-lab instead, or ./demo-state for the synthetic demo (no sudo needed). The command exports only summary.json and its SHA-256 reference into a new UTC-dated ZIP. It does not open the actively written DuckDB file. When run via sudo it attempts to return the archive to the invoking user. The report contains bounded grant samples, scope and runtime metadata, and may expose security-policy type names. Review before sharing. The separate RHEL P0 experiment suite provides richer per-trial compatibility/performance evidence.
+
+## 3. Local validation and outstanding tests
+
+The included unit and simulated integration tests cover schema and positive-only decoding, malformed framing, inventory expansion and conditions, configuration validation, daily countdowns, duplicate observations, persistence, generation reset, restart handling, gap handling, synthetic collector shutdown and dated evidence export. All 17 passed using DuckDB 1.5.6 on Python 3.12.16 / Debian. The simulated collector emits only fixture NDJSON. This is not a real kernel or Gadget test.
+
+RHEL deployment, pinned local Gadget image compatibility, distro SETools version, exact positive-event schema, actual overhead, trace loss, kernel cache-hit coverage and readiness remain unqualified. The current detector never marks a grant dormant. Candidate reporting at the end of a retention cycle is explicitly a list of unobserved permissions within an audited-only subset. Before a production pilot, establish acceptable overhead, rollback and service isolation in a lab; collect production observation only with administrative approval.
+
+## 4. Upstream direction
+
+Implementations should remain small and reviewable. The standalone experiment is intentionally not an upstream patch. If it proves useful, discuss integration with SELinux maintainers; the current DuckDB and Inspektor Gadget dependencies may need review. The previous v0.1 architecture specification is retained as historical design context; this PoC replaces its SQLite, per-grant last-use timestamps and deadline indexes with DuckDB, positive candidate removal and shared retention countdowns.
+
+Sources:
+- [Inspektor Gadget trace_selinux](https://inspektor-gadget.io/docs/latest/gadgets/trace_selinux/).
+- [SETools repository](https://github.com/SELinuxProject/setools), including TE rule expansion and conditional evaluation.
+- [DuckDB Python API](https://duckdb.org/docs/stable/clients/python/dbapi).
+- [SELinux userspace contributing guide](https://github.com/SELinuxProject/selinux/blob/main/CONTRIBUTING.md).
+
+No licensing decision is imposed in this experimental bundle; choose an appropriate GPL-compatible licence with the maintainers before publication or upstream submission.
+
+## 5. CI qualification
+
+GitHub Actions runs on Fedora 44 and CentOS Stream 9 userlands using ordinary,
+unprivileged job containers. Each matrix job installs the distro SETools and
+targeted policy, executes the unit and CLI functional suites, exercises the
+real compiled policy **offline** and checks the systemd unit syntax. CI must
+not attach eBPF to the host, change SELinux state, load policy or use privileged
+containers. The simulated collector tests do not represent real Gadget
+qualification. A dedicated enforcing RHEL or Fedora VM remains necessary for
+live tests. No production deployment is performed by CI.
+
+Outside CI, the packaged-policy tests run only if `ESCHEATOR_TEST_POLICY` is set
+to the path of a compatible binary targeted policy. The workflow explicitly
+requires that file and fails if it is missing; the dependency imports also
+fail if DuckDB or SETools is unavailable.

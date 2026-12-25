@@ -1,0 +1,9 @@
+# PoC only: select concrete SELinux subject types that you have approved.
+source_types = ["sshd_t"]
+retention_days = 90
+max_grants = 250000
+checkpoint_seconds = 30
+
+# Existing trusted local gadget in the root-visible image store.
+# Prefer an administrator-verified immutable digest.
+gadget = "ghcr.io/inspektor-gadget/gadget/trace_selinux:latest"

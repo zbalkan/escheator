@@ -1,0 +1,203 @@
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from collections import namedtuple
+from escheator import (Grant, RetentionPolicy, positive_grants, expand_inventory,
+    parse_booleans, Store, Tracker, DayClock, Framer, atomic_summary, demo, evidence, load_config)
+
+G=Grant("source_t","target_t","file","read")
+H=Grant("source_t","target_t","file","write")
+J=Grant("source_t","target_t","file","getattr")
+
+
+def event(**kw):
+    d=dict(result=0, denied=0, requested=3, audited=1, requested_unknown=0,
+           denied_unknown=0, audited_unknown=0, requested_perms="read write",
+           audited_perms="read", scontext="u:r:source_t:s0", tcontext="u:r:target_t:s0:c1,c2", tclass="file")
+    d.update(kw)
+    return d
+
+
+class UnitTests(unittest.TestCase):
+    def test_positive_only_audited(self):
+        self.assertEqual(positive_grants(event()),(G,))
+        self.assertEqual(positive_grants(event(denied=2)),())
+        self.assertEqual(positive_grants(event(result=-13)),())
+
+    def test_reject_bad_evidence(self):
+        for bad in (event(audited_unknown=1),event(audited_perms="read write"),
+                    event(requested=0),event(audited=4),event(scontext="x"*128),
+                    event(result=True),event(audited_perms="delete"),event(requested_unknown=None)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                positive_grants(bad)
+
+    def test_multi_bit(self):
+        self.assertEqual(set(positive_grants(event(audited=3,audited_perms=["read","write"]))),{G,H})
+
+    def test_framer_chunk_boundary_and_bad_lines(self):
+        f=Framer()
+        b=(json.dumps(event())+"\n").encode()
+        self.assertEqual(list(f.feed(b[:13])),[])
+        self.assertEqual(list(f.feed(b[13:]+b"{bad}\n")),[event()])
+        self.assertEqual(f.invalid,1)
+        self.assertEqual(list(f.feed(b"x"*65537)),[])
+        self.assertEqual(list(f.feed(b"suffix\n"+b)),[event()])
+        self.assertEqual(f.invalid,2)
+        self.assertLessEqual(len(f.buffer),65536)
+
+    def test_clock_never_catches_up(self):
+        c=DayClock(0,10)
+        self.assertFalse(c.ready(9))
+        self.assertTrue(c.ready(100))
+        c.reset(100)
+        self.assertFalse(c.ready(100))
+
+    def test_config(self):
+        self.assertEqual(RetentionPolicy(90,("source_t",)).retention_days,90)
+        for args in ((0,("source_t",)),(90,()),(True,("source_t",)),(90,("source_t","source_t"))):
+            with self.assertRaises(ValueError): RetentionPolicy(*args)
+
+    def test_boolean_parser(self):
+        self.assertEqual(parse_booleans("a --> on\nb --> off\n"),{"a":True,"b":False})
+        for raw in ("a on","a --> unknown","a --> on\na --> off"):
+            with self.assertRaises(ValueError): parse_booleans(raw)
+
+    def test_inventory_expansion_and_conditions(self):
+        class Types:
+            def __init__(self,*names):self.names=names
+            def expand(self):return iter(self.names)
+        class Rule:
+            ruletype="allow"
+            extended=False
+            source=Types("source_t","other_t")
+            target=Types("target_t","target2_t")
+            tclass="file"
+            perms=("read","write")
+            def enabled(self,**kwargs):return kwargs["active"]
+        r=Rule()
+        self.assertEqual(len(expand_inventory([r,r],{"source_t"},{"active":True},4)),4)
+        with self.assertRaises(ValueError): expand_inventory([r],{"source_t"},{"active":True},3)
+        with self.assertRaises(ValueError): expand_inventory([r],{"source_t"},{"active":False},4)
+
+    def test_atomic_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"summary.json"
+            atomic_summary(p,{"a":1})
+            atomic_summary(p,{"a":2})
+            self.assertEqual(json.loads(p.read_text()),{"a":2})
+            self.assertEqual(list(Path(d).iterdir()),[p])
+
+
+@unittest.skipUnless(importlib.util.find_spec("duckdb"),"DuckDB unavailable")
+class PersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.dir=tempfile.TemporaryDirectory()
+        self.path=Path(self.dir.name)/"db"
+        self.store=Store(self.path)
+        self.store.initialise("one",{G,H,J},2)
+    def tearDown(self):
+        self.store.close()
+        self.dir.cleanup()
+    def test_idempotence_and_renew(self):
+        t=Tracker(self.store)
+        t.activity(event()); t.activity(event())
+        self.assertEqual(len(t.dirty),1)
+        self.assertEqual(len(t.pending),2)
+        self.assertFalse(t.flush(day=True))
+        self.assertEqual(self.store.state()["remaining"],1)
+        self.assertTrue(t.flush(day=True))
+        s=self.store.summary()
+        self.assertEqual(s["last_review_count"],2)
+        self.assertEqual(s["last_review_status"],"not_observed")
+        self.assertEqual(s["dormant_confirmed"],0)
+        self.assertFalse(s["coverage_qualified"])
+        self.assertEqual(len(t.pending),3)
+        self.assertEqual(self.store.state()["remaining"],2)
+    def test_gap_does_not_decrement(self):
+        t=Tracker(self.store)
+        t.activity(event())
+        t.flush(day=True,gap=True)
+        self.assertEqual(self.store.state()["remaining"],2)
+        self.assertEqual(self.store.state()["gaps"],1)
+        self.assertEqual(self.store.summary()["observed_count"],1)
+    def test_restart_preserves_completed_days(self):
+        t=Tracker(self.store); t.activity(event()); t.flush(day=True)
+        self.store.close()
+        self.store=Store(self.path)
+        self.assertFalse(self.store.initialise("one",{G,H,J},2))
+        self.assertEqual(self.store.state()["remaining"],1)
+        self.assertEqual(self.store.state()["gaps"],1)
+        self.assertNotIn(G,Tracker(self.store).pending)
+    def test_generation_resets(self):
+        t=Tracker(self.store); t.activity(event()); t.flush(day=True)
+        self.assertTrue(self.store.initialise("two",{G,J},2))
+        self.assertEqual(self.store.state()["remaining"],2)
+        self.assertEqual(set(self.store.pending()),{G,J})
+    def test_multi_chunk_batch(self):
+        grants={Grant("source_t","target_"+str(i)+"_t","file","read") for i in range(9000)}
+        self.store.initialise("large",grants,2)
+        pending=self.store.pending()
+        self.assertEqual(len(pending),9000)
+        self.store.commit(list(pending.values())[:8500])
+        self.assertEqual(self.store.summary()["observed_count"],8500)
+        self.assertEqual(len(self.store.pending()),500)
+
+    def test_inventory_mismatch_rejected(self):
+        with self.assertRaises(ValueError): self.store.initialise("one",{G,J},2)
+    def test_simulated_live_process_and_graceful_stop(self):
+        import subprocess
+        import sys
+        import threading
+        import types
+        import escheator
+        # A benign synthetic NDJSON child; no real collector or host policy access.
+        root=Path(self.dir.name)
+        fake_guard={"boot":"fixture","policyload":1,"booleans":{}}
+        original_popen=subprocess.Popen
+        def fake_child(_args, **kwargs):
+            payload=json.dumps(event())
+            return original_popen([sys.executable,"-c",
+                 "import time; print("+repr(payload)+",flush=True); time.sleep(20)"],**kwargs)
+        cfg=RetentionPolicy(2,("source_t",),checkpoint_seconds=5)
+        escheator.STOP=False
+        timer=threading.Timer(0.5,escheator.signal_stop)
+        try:
+            with patch.object(escheator,"host_guard",return_value=fake_guard), \
+                 patch.object(escheator,"collector_identity",return_value="fixture"), \
+                 patch.object(escheator,"policy_digest",return_value="fixture"), \
+                 patch.object(escheator,"inventory",return_value={G,H,J}), \
+                 patch.object(escheator.os,"geteuid",return_value=0), \
+                 patch.object(escheator.subprocess,"Popen",side_effect=fake_child), \
+                 patch.dict(sys.modules,{"setools":types.SimpleNamespace(__version__="fixture")}):
+                timer.start()
+                escheator.live(cfg,root)
+            summary=json.loads((root/"summary.json").read_text())
+            self.assertEqual(summary["mode"],"live_stopped")
+            self.assertEqual(summary["observed_count"],1)
+            self.assertEqual(summary["pending_count"],2)
+            self.assertEqual(summary["cycle"]["remaining"],2)
+            self.assertFalse(summary["coverage_qualified"])
+        finally:
+            timer.cancel()
+            timer.join()
+            escheator.STOP=False
+
+    def test_evidence(self):
+        import zipfile
+        d=Path(self.dir.name)
+        demo(d)
+        evidence(d,d)
+        files=list(d.glob("Escheator-PoC-evidence-*.zip"))
+        self.assertEqual(len(files),1)
+        with zipfile.ZipFile(files[0]) as z:
+            self.assertIsNone(z.testzip())
+            s=json.loads(z.read("summary.json"))
+            self.assertEqual(s["mode"],"synthetic_demo")
+            self.assertEqual(s["last_review_count"],2)
+            self.assertFalse(s["coverage_qualified"])
+
+if __name__=="__main__":
+    unittest.main()
