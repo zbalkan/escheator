@@ -239,9 +239,14 @@ def main(argv=None):
                                                ('restart_after', '2m', root/'restart')):
                 if cancelled.is_set():
                     break
+                print(json.dumps({'event': 'qualification_phase_start', 'phase': name,
+                                  'retention_period': duration}), flush=True)
                 phase = run_phase(replace(cfg, retention_period=duration), directory, name, args.timeout_seconds, cancelled)
                 report['phases'].append(phase)
-                if not evaluate([phase])['checks'][name]:
+                passed = evaluate([phase])['checks'][name]
+                print(json.dumps({'event': 'qualification_phase_end', 'phase': name, 'pass': passed,
+                                  **{k: phase.get(k) for k in ('trigger', 'elapsed_seconds', 'error_type', 'error_detail')}}), flush=True)
+                if not passed:
                     break
     except Exception as exc:
         report['error_type'] = type(exc).__name__

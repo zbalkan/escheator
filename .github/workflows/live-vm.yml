@@ -13,27 +13,88 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scripts:
+    name: Shell and qualification-controller contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate every stage script
+        shell: bash
+        run: |
+          for script in ci/*.sh ci/guest/*.sh; do
+            echo "Checking $script"
+            bash -n "$script"
+          done
+      - name: Test controller and evidence reviewer
+        run: python3 -W error::ResourceWarning -m unittest -v test_qualify_live test_ci_report
+
+  database:
+    name: Native DuckDB preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/escheator-preflight"
+          "$RUNNER_TEMP/escheator-preflight/bin/python" -m pip install -r requirements.txt
+      - name: Run real in-memory accounting and persistence tests
+        run: $RUNNER_TEMP/escheator-preflight/bin/python -W error::ResourceWarning -m unittest -v test_escheator.MemoryStoreTests test_escheator.PersistenceTests test_specification
+
   live:
     name: Fedora 44 enforcing guest
+    needs: [scripts, database]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - name: Check out repository
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Validate database preflight before guest boot
-        run: |
-          python3 -m venv "$RUNNER_TEMP/escheator-preflight"
-          "$RUNNER_TEMP/escheator-preflight/bin/python" -m pip install -r requirements.txt
-          "$RUNNER_TEMP/escheator-preflight/bin/python" -W error::ResourceWarning -m unittest -v test_escheator.MemoryStoreTests test_specification
       - name: Install VM tools
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils openssh-client curl gnupg
-      - name: Run real guest qualification
-        run: bash ci/live-vm-host.sh
-      - name: Preserve qualification evidence
+      - name: Download and verify pinned Fedora image
+        run: bash ci/vm-image.sh
+      - name: Boot disposable Fedora guest
+        run: bash ci/vm-boot.sh
+      - name: Await SSH and enforcing SELinux; transfer test scripts
+        run: bash ci/vm-ready.sh
+      - name: Install guest distribution and Python dependencies
+        run: bash ci/vm-guest-step.sh packages
+      - name: Check guest kernel instrumentation prerequisites
+        run: bash ci/vm-guest-step.sh kernel
+      - name: Verify and install pinned Inspektor Gadget release
+        run: bash ci/vm-guest-step.sh collector-binary
+      - name: Pull, verify and inspect pinned Gadget image
+        run: bash ci/vm-guest-step.sh collector-image
+      - name: Verify and stage audit-only fixture
+        id: fixture
+        run: bash ci/vm-guest-step.sh fixture
+      - name: Check collector identity stability independently
+        run: bash ci/vm-guest-step.sh identity
+      - name: Run three live qualification phases with SSH activity
+        # Preserve evidence even when the independent identity check fails.
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        run: bash ci/vm-qualify.sh
+      - name: Count independent audit evidence after fixture activity
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        run: bash ci/vm-guest-step.sh audit-summary
+      - name: Collect qualification archive and final enforcement status
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        run: bash ci/vm-evidence.sh
+      - name: Stop VM and preserve bounded serial diagnostics
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        run: bash ci/vm-cleanup.sh
+      - name: Preserve stage logs and qualification evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -41,3 +102,21 @@ jobs:
           path: live-vm-evidence/
           if-no-files-found: warn
           retention-days: 7
+
+  review:
+    name: Independent qualification evidence review
+    needs: live
+    if: ${{ always() && needs.live.result != 'skipped' && needs.live.result != 'cancelled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download evidence from the VM job
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: escheator-live-vm-evidence
+          path: live-vm-evidence
+      - name: Verify archive and explain phase and restart results
+        run: python3 -m ci.report_qualification live-vm-evidence
