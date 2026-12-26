@@ -289,16 +289,24 @@ class SimulatedObserverTests(unittest.TestCase):
             return original_popen([sys.executable,"-c",
                  "import os,time; time.sleep("+repr(delay)+"); os.write(1,"+repr((emitted+"\n").encode())+"); time.sleep("+repr(lifetime)+")"],**kwargs)
         escheator.STOP=False
+        # Replace only the SETools fixture; patch.dict(sys.modules, ...) would also
+        # unload any native DuckDB modules imported while the observer runs.
+        missing = object()
+        original_setools = sys.modules.get("setools", missing)
+        sys.modules["setools"] = types.SimpleNamespace(__version__="fixture")
         try:
             with patch.object(escheator,"host_guard",return_value=fake_guard), \
                  patch.object(escheator,"collector_identity",return_value="fixture"), \
                  patch.object(escheator,"policy_digest",return_value="fixture"), \
                  patch.object(escheator,"inventory",return_value={G,H,J}), \
                  patch.object(escheator.os,"geteuid",return_value=0), \
-                 patch.object(escheator.subprocess,"Popen",side_effect=fake_child), \
-                 patch.dict(sys.modules,{"setools":types.SimpleNamespace(__version__="fixture")}):
+                 patch.object(escheator.subprocess,"Popen",side_effect=fake_child):
                 yield escheator
         finally:
+            if original_setools is missing:
+                sys.modules.pop("setools", None)
+            else:
+                sys.modules["setools"] = original_setools
             escheator.STOP=False
 
     def simulate_until(self,period,stop_when,**host):
