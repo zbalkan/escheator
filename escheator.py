@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
@@ -254,15 +255,33 @@ def collector_args(cfg):
             "--denials-only=false", "--collect-kstack=false", "--collect-ustack=false", "-o", "json"]
 
 
+def collector_manifest(cfg):
+    # The installed IG release exposes the resolved local OCI manifest digest.
+    # Full inspect metadata can vary even for exactly the same image.
+    manifest = command(["ig", "image", "inspect", cfg.gadget, "--extra-info=oci.digest",
+                        "--auto-mount-filesystems=false", "-o", "json"]).strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest):
+        raise ValueError("resolved local Gadget manifest digest unavailable")
+    return manifest
+
+
+def collector_binary_digest():
+    executable = shutil.which("ig")
+    if not executable:
+        raise RuntimeError("Inspektor Gadget executable unavailable")
+    h = hashlib.sha256()
+    with open(executable, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def collector_identity(cfg):
-    # IG builds some options dynamically from the local gadget. Bare `ig run --help`
-    # is not an authoritative list. Probe the exact invocation in help-only mode;
-    # require all flags to parse, with no pull/auto-mount or execution of the gadget.
-    # Inspect/verify provenance remains a separate administrator precondition.
+    # Probe the exact local invocation. Identity is content-based, not a hash
+    # of volatile inspect metadata. Administrator provenance checks still apply.
     command(collector_args(cfg) + ["--help"])
-    metadata = command(["ig", "image", "inspect", cfg.gadget, "--auto-mount-filesystems=false", "-o", "json"])
-    json.loads(metadata)
-    return digest([cfg.gadget, command(["ig", "version"]), metadata])
+    return digest(["manifest-and-executable-v1", cfg.gadget, collector_manifest(cfg),
+                   collector_binary_digest(), command(["ig", "version"]).strip()])
 
 
 class Store:

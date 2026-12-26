@@ -18,7 +18,7 @@ log_step() {
 }
 
 finish_step() { printf 'COMPLETE %s %s\n' "$1" "$(date -u +%FT%TZ)"; }
-ssh_opts=(-i "$VM_WORK/id_ed25519" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$VM_WORK/known_hosts" -o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
+ssh_opts=(-o ControlMaster=no -o ControlPath=none -i "$VM_WORK/id_ed25519" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$VM_WORK/known_hosts" -o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
 sshvm() { ssh "${ssh_opts[@]}" -p 2222 fedora@127.0.0.1 "$@"; }
 scpvm() { scp "${ssh_opts[@]}" -P 2222 "$@"; }
 vm_running() {

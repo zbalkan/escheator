@@ -85,14 +85,33 @@ class UnitTests(unittest.TestCase):
     def test_collector_help_probes_exact_local_only_invocation(self):
         import escheator
         cfg=RetentionPolicy("1m", ("source_t",))
-        with patch.object(escheator,"command",side_effect=["Usage: ig run",'{}',"ig fixture"]) as cmd:
-            self.assertEqual(escheator.collector_identity(cfg),escheator.digest([cfg.gadget,"ig fixture",'{}']))
+        manifest = "sha256:" + "a" * 64
+        with patch.object(escheator,"command",side_effect=["Usage: ig run",manifest+"\n","ig fixture"]) as cmd, \
+             patch.object(escheator,"collector_binary_digest",return_value="b"*64):
+            self.assertEqual(escheator.collector_identity(cfg),escheator.digest([
+                "manifest-and-executable-v1",cfg.gadget,manifest,"b"*64,"ig fixture"]))
+        self.assertIn("--extra-info=oci.digest",cmd.call_args_list[1].args[0])
         args=cmd.call_args_list[0].args[0]
         self.assertEqual(args,escheator.collector_args(cfg)+["--help"])
         self.assertIn("--pull=never",args)
         self.assertIn("--auto-mount-filesystems=false",args)
         self.assertIn("--collect-kstack=false",args)
         self.assertIn("--collect-ustack=false",args)
+
+    def test_collector_identity_stable_and_content_sensitive(self):
+        import escheator
+        cfg=RetentionPolicy("1m", ("source_t",))
+        def identity(manifest, executable):
+            with patch.object(escheator,"command",side_effect=["help",manifest,"version"]), \
+                 patch.object(escheator,"collector_binary_digest",return_value=executable):
+                return escheator.collector_identity(cfg)
+        a, b = "sha256:"+"a"*64, "sha256:"+"b"*64
+        self.assertEqual(identity(a,"a"*64),identity(a+"\n","a"*64))
+        self.assertNotEqual(identity(a,"a"*64),identity(b,"a"*64))
+        self.assertNotEqual(identity(a,"a"*64),identity(a,"b"*64))
+        for invalid in ("", "{}", "sha256:abc", '"'+a+'"', a+"\nextra"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                identity(invalid,"a"*64)
 
     def test_collector_failed_help_aborts_preflight(self):
         import escheator

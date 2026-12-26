@@ -66,5 +66,33 @@ class EvidenceReviewTests(unittest.TestCase):
             self.assertIn('expected one qualification archive, found 0', out.getvalue())
 
 
+
+class IndependentAuditTests(unittest.TestCase):
+    def test_only_matching_successful_fresh_fixture_is_witness(self):
+        import tempfile
+        from pathlib import Path
+        from ci.audit_evidence import summarize, witnessed
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'audit.log'
+            self.assertFalse(witnessed(summarize(path, 100)))
+            def row(when, decision, source, target, klass, perm):
+                return (f'type=AVC msg=audit({when}.1:1): avc: {decision} {{ {perm} }} '
+                        f'scontext=system_u:system_r:{source}:s0 '
+                        f'tcontext=system_u:object_r:{target}:s0 tclass={klass}\n')
+            path.write_text(row(99,'granted','sshd_t','sshd_t','tcp_socket','accept') +
+                            row(100,'denied','sshd_t','sshd_t','tcp_socket','accept') +
+                            row(100,'granted','other_t','sshd_t','tcp_socket','accept') +
+                            row(100,'granted','sshd_t','sshd_t','file','accept'))
+            result = summarize(path, 100)
+            self.assertEqual(result['matching_denied_accept'], 1)
+            self.assertFalse(witnessed(result))
+            with path.open('a') as f:
+                f.write(row(101,'granted','sshd_t','sshd_t','tcp_socket','accept'))
+                f.write(row(101,'granted','sshd_t','ssh_home_t','file','read'))
+            result = summarize(path, 100)
+            self.assertEqual(result['matching_granted_accept'], 1)
+            self.assertEqual(result['matching_granted_read'], 1)
+            self.assertTrue(witnessed(result))
+
 if __name__ == '__main__':
     unittest.main()
