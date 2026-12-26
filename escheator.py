@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.util
+import csv
 import datetime as dt
 import hashlib
+import io
 import fcntl
 import json
 import os
@@ -315,9 +317,16 @@ class Store:
             self.db.execute("INSERT INTO cycle_state VALUES (?,?,?,?,1,0,NULL,NULL,?,?)", [STATE_VERSION, generation, retention, retention, boot, policyload_counter])
             ordered = sorted(grants)
             for i in range(0, len(ordered), 4096):
-                chunk = ordered[i:i+4096]
-                cols = [[g[j] for g in chunk] for j in range(4)]
-                self.db.execute("INSERT INTO inventory SELECT unnest(?::INTEGER[]), unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), false", [list(range(i,i+len(chunk))), *cols])
+                # Feed a bounded in-memory CSV batch through DuckDB's vectorised
+                # reader rather than binding thousands of individual Python values.
+                # No temporary policy data files, schema inference or SQL interpolation.
+                with io.StringIO(newline="") as batch:
+                    csv.writer(batch, lineterminator="\n").writerows(
+                        (row_id, *grant, False) for row_id, grant in enumerate(ordered[i:i+4096], i))
+                    batch.seek(0)
+                    self.db.read_csv(batch, header=False, sep=",", quotechar='"', escapechar='"',
+                                     dtype=["INTEGER", "VARCHAR", "VARCHAR", "VARCHAR", "VARCHAR", "BOOLEAN"],
+                                     parallel=False).insert_into("inventory")
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
@@ -480,6 +489,7 @@ def live(cfg, directory):
     image = startup_step("collector_identity", collector_identity, cfg)
     policy_hash = startup_step("policy_digest", policy_digest)
     grants = startup_step("inventory", inventory, cfg, initial["booleans"])
+    print(json.dumps({"event": "inventory_ready", "inventory_count": len(grants)}), flush=True)
     if startup_step("verify_host_guard", host_guard) != initial or startup_step("verify_policy_digest", policy_digest) != policy_hash:
         raise RuntimeError("policy changed while inventory was built")
     retention = parse_period(cfg.retention_period)

@@ -211,6 +211,31 @@ class MemoryStoreTests(unittest.TestCase):
         self.assertEqual(self.store.summary()["observed_count"],8500)
         self.assertEqual(len(self.store.pending()),500)
 
+    def test_bulk_replacement_rolls_back_after_first_insert(self):
+        tracker = Tracker(self.store)
+        tracker.activity(event())
+        tracker.flush(minutes=2)
+        before = self.store.summary()
+        pending = self.store.pending()
+        real_db = self.store.db
+
+        class FailSecondBatch:
+            calls = 0
+            def __getattr__(self, key):
+                return getattr(real_db, key)
+            def read_csv(self, *args, **kwargs):
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("fixture bulk import failure")
+                return real_db.read_csv(*args, **kwargs)
+
+        grants = {Grant("source_t", f"target_{i}_t", "file", "read") for i in range(4097)}
+        with patch.object(self.store, "db", FailSecondBatch()):
+            with self.assertRaisesRegex(RuntimeError, "fixture bulk import failure"):
+                self.store.initialise("changed", grants, 3)
+        self.assertEqual(self.store.summary(), before)
+        self.assertEqual(self.store.pending(), pending)
+
     def test_inventory_mismatch_rejected(self):
         with self.assertRaises(ValueError): self.store.initialise("one",{G,J},2)
     def test_delayed_checkpoint_completes_only_one_cycle(self):
@@ -253,6 +278,26 @@ class PersistenceTests(unittest.TestCase):
     def tearDown(self):
         self.store.close()
         self.dir.cleanup()
+    def test_bulk_inventory_50000_grants_persist_and_keep_stable_ids(self):
+        import time
+        grants = {Grant("source_t", f"target_{i:05d}_t", "file", "read") for i in range(49999)}
+        # Explicit VARCHAR typing must preserve numeric-looking policy identifiers.
+        grants.add(Grant("1", "001", "file", "read"))
+        start = time.perf_counter()
+        self.assertTrue(self.store.initialise("large-file", grants, 2))
+        print("file-backed 50000-grant initialisation seconds:", round(time.perf_counter() - start, 3))
+        expected = {grant: i for i, grant in enumerate(sorted(grants))}
+        self.assertEqual(self.store.pending(), expected)
+        sample = next(iter(expected))
+        self.store.commit([expected[sample]], minutes=1)
+        self.store.close()
+        self.store = Store(self.path)
+        self.assertFalse(self.store.initialise("large-file", grants, 2))
+        del expected[sample]
+        self.assertEqual(self.store.pending(), expected)
+        self.assertEqual(self.store.summary()["observed_count"], 1)
+        self.assertEqual(self.store.state()["remaining"], 1)
+
     def test_restart_preserves_completed_units(self):
         t=Tracker(self.store); t.activity(event()); t.flush(minutes=1)
         self.store.close()

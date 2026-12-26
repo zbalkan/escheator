@@ -26,7 +26,7 @@ flowchart TD
     H --> I["journald and summary.json"]
 ```
 
-One process owns the database. A full, deduplicated scoped inventory remains durable. Pending grants are keyed by identity, mapped to persistent integer IDs; first observations remove candidates in expected O(1) time and stage only dirty IDs. Frequently repeated events do not produce additional database modifications. Dirty IDs and minute countdown transitions are committed atomically. The complete pending set is renewed at cycle completion. DuckDB's vectorised scans support periodic summaries; no per-event SQL, sliding window or per-grant timestamp exists.
+One process owns the database. A full, deduplicated scoped inventory remains durable. Pending grants are keyed by identity, mapped to persistent integer IDs; first observations remove candidates in expected O(1) time and stage only dirty IDs. Frequently repeated events do not produce additional database modifications. Dirty IDs and minute countdown transitions are committed atomically. Fresh inventories use bounded in-memory CSV batches with explicitly typed columns and stable sorted grant IDs, avoiding per-value binding overhead and temporary inventory files. Generation replacement remains one transaction. The complete pending set is renewed at cycle completion. DuckDB's vectorised scans support periodic summaries; no per-event SQL, sliding window or per-grant timestamp exists.
 
 ### Retention semantics
 
