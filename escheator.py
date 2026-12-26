@@ -8,7 +8,6 @@ import ctypes.util
 import csv
 import datetime as dt
 import hashlib
-import io
 import fcntl
 import json
 import os
@@ -317,14 +316,17 @@ class Store:
             self.db.execute("INSERT INTO cycle_state VALUES (?,?,?,?,1,0,NULL,NULL,?,?)", [STATE_VERSION, generation, retention, retention, boot, policyload_counter])
             ordered = sorted(grants)
             for i in range(0, len(ordered), 4096):
-                # Feed a bounded in-memory CSV batch through DuckDB's vectorised
-                # reader rather than binding thousands of individual Python values.
-                # No temporary policy data files, schema inference or SQL interpolation.
-                with io.StringIO(newline="") as batch:
+                # Use a bounded anonymous Linux memory file, not the Python file-like
+                # adapter (which requires fsspec). The file is never named on disk.
+                # The native reader receives a path and fixed types, not SQL fragments.
+                with os.fdopen(os.memfd_create("escheator-inventory", os.MFD_CLOEXEC),
+                               "w+", encoding="utf-8", newline="") as batch:
                     csv.writer(batch, lineterminator="\n").writerows(
                         (row_id, *grant, False) for row_id, grant in enumerate(ordered[i:i+4096], i))
+                    batch.flush()
                     batch.seek(0)
-                    self.db.read_csv(batch, header=False, sep=",", quotechar='"', escapechar='"',
+                    self.db.read_csv(f"/proc/self/fd/{batch.fileno()}", header=False, sep=",",
+                                     quotechar='"', escapechar='"',
                                      dtype=["INTEGER", "VARCHAR", "VARCHAR", "VARCHAR", "VARCHAR", "BOOLEAN"],
                                      parallel=False).insert_into("inventory")
             self.db.execute("COMMIT")
