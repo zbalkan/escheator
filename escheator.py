@@ -243,12 +243,17 @@ def policy_digest():
     return h.hexdigest()
 
 
+def collector_args(cfg):
+    return ["ig", "run", cfg.gadget, "--pull=never", "--auto-mount-filesystems=false",
+            "--denials-only=false", "--collect-kstack=false", "--collect-ustack=false", "-o", "json"]
+
+
 def collector_identity(cfg):
-    helptext = command(["ig", "run", "--help"])
-    for token in ("--pull", "--auto-mount-filesystems"):
-        if not re.search(re.escape(token) + r"(?:\s|=|,|$)", helptext):
-            raise RuntimeError("required local-only Gadget option unavailable")
-    # Inspect the pre-existing local image. No pull or changes to verification.
+    # IG builds some options dynamically from the local gadget. Bare `ig run --help`
+    # is not an authoritative list. Probe the exact invocation in help-only mode;
+    # require all flags to parse, with no pull/auto-mount or execution of the gadget.
+    # Inspect/verify provenance remains a separate administrator precondition.
+    command(collector_args(cfg) + ["--help"])
     metadata = command(["ig", "image", "inspect", cfg.gadget, "--auto-mount-filesystems=false", "-o", "json"])
     json.loads(metadata)
     return digest([cfg.gadget, command(["ig", "version"]), metadata])
@@ -482,8 +487,7 @@ def live(cfg, directory):
                     "collector_identity_sha256":image,"inventory_semantics":"enabled ordinary TE allow tuples; not full-context effective access"}
         del grants
         # A local, approved image only. No stack capture and no automatic mounts.
-        args = ["ig","run",cfg.gadget,"--pull=never","--auto-mount-filesystems=false",
-                "--denials-only=false","--collect-kstack=false","--collect-ustack=false","-o","json"]
+        args = collector_args(cfg)
         if STOP:
             return
         child = subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)

@@ -28,7 +28,10 @@ prepare)
     ig version
     ig image pull "$image" --auto-mount-filesystems=false
     ig image verify "$image" --auto-mount-filesystems=false
-    ig image inspect "$image" --extra-info=oci.digest -o json --auto-mount-filesystems=false
+    digest=$(ig image inspect "$image" --extra-info=oci.digest -o json --auto-mount-filesystems=false)
+    printf "Resolved gadget manifest: %s\n" "$digest"
+    test "$digest" = sha256:f0e358222b55695eea65228d48d8a80f7e186cca96918bd058e89727a55ddfc3
+    ig run "$image" --pull=never --auto-mount-filesystems=false --denials-only=false --collect-kstack=false --collect-ustack=false -o json --help
     python3 -m venv --system-site-packages .venv
     .venv/bin/python -m pip install -r requirements.txt
     .venv/bin/python -c 'import duckdb,setools; print(duckdb.__version__,setools.__version__)'
@@ -47,7 +50,13 @@ qualify)
     test -f lab.toml
     test -d evidence
     # Run as root only inside the disposable guest. The app itself remains report-only.
+    set +e
     .venv/bin/python qualify_live.py --config lab.toml --output-dir evidence --timeout-seconds 180
+    rc=$?
+    set -e
+    # Print bounded qualification results so CI failures are diagnosable without downloading the archive.
+    .venv/bin/python -c 'import json,pathlib,zipfile; p=next(pathlib.Path("evidence").glob("Escheator-Live-Qualification-*.zip")); z=zipfile.ZipFile(p); d=json.loads(z.read("qualification.json")); print(json.dumps({"result":d["result"],"phases":[{k:p.get(k) for k in ("phase","trigger","elapsed_seconds","error_type","error_detail")} for p in d["phases"]]},sort_keys=True))'
+    exit "$rc"
     ;;
 *) exit 2;;
 esac

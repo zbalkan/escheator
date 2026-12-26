@@ -82,6 +82,26 @@ class UnitTests(unittest.TestCase):
                     "1 d"," 1d","1d\n","1d12h","\u0661d","3651d","87601h","5256001m"):
             with self.subTest(raw=raw), self.assertRaises(ValueError): parse_period(raw)
 
+    def test_collector_help_probes_exact_local_only_invocation(self):
+        import escheator
+        cfg=RetentionPolicy("1m", ("source_t",))
+        with patch.object(escheator,"command",side_effect=["Usage: ig run",'{}',"ig fixture"]) as cmd:
+            self.assertEqual(escheator.collector_identity(cfg),escheator.digest([cfg.gadget,"ig fixture",'{}']))
+        args=cmd.call_args_list[0].args[0]
+        self.assertEqual(args,escheator.collector_args(cfg)+["--help"])
+        self.assertIn("--pull=never",args)
+        self.assertIn("--auto-mount-filesystems=false",args)
+        self.assertIn("--collect-kstack=false",args)
+        self.assertIn("--collect-ustack=false",args)
+
+    def test_collector_failed_help_aborts_preflight(self):
+        import escheator
+        cfg=RetentionPolicy("1m", ("source_t",))
+        with patch.object(escheator,"command",side_effect=RuntimeError("fixture unsupported flag")) as cmd:
+            with self.assertRaises(RuntimeError):
+                escheator.collector_identity(cfg)
+        self.assertEqual(cmd.call_count,1)
+
     def test_boolean_parser(self):
         self.assertEqual(parse_booleans("a --> on\nb --> off\n"),{"a":True,"b":False})
         for raw in ("a on","a --> unknown","a --> on\na --> off"):
