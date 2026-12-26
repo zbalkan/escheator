@@ -89,10 +89,11 @@ class UnitTests(unittest.TestCase):
         with patch.object(escheator,"command",side_effect=["Usage: ig run",manifest+"\n","ig fixture"]) as cmd, \
              patch.object(escheator,"collector_binary_digest",return_value="b"*64):
             self.assertEqual(escheator.collector_identity(cfg),escheator.digest([
-                "manifest-and-executable-v1",cfg.gadget,manifest,"b"*64,"ig fixture"]))
+                "manifest-and-executable-v2",escheator.collector_args(cfg),manifest,"b"*64,"ig fixture"]))
         self.assertIn("--extra-info=oci.digest",cmd.call_args_list[1].args[0])
         args=cmd.call_args_list[0].args[0]
         self.assertEqual(args,escheator.collector_args(cfg)+["--help"])
+        self.assertIn("--host=true",args)
         self.assertIn("--pull=never",args)
         self.assertIn("--auto-mount-filesystems=false",args)
         self.assertIn("--collect-kstack=false",args)
@@ -112,6 +113,29 @@ class UnitTests(unittest.TestCase):
         for invalid in ("", "{}", "sha256:abc", '"'+a+'"', a+"\nextra"):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 identity(invalid,"a"*64)
+
+    def test_collector_arguments_affect_generation_identity(self):
+        import escheator
+        cfg = RetentionPolicy("1m", ("source_t",))
+        args = escheator.collector_args(cfg)
+        def identity(argv):
+            with patch.object(escheator, "collector_args", return_value=argv), \
+                 patch.object(escheator, "command", side_effect=["help", "sha256:"+"a"*64, "version"]), \
+                 patch.object(escheator, "collector_binary_digest", return_value="b"*64):
+                return escheator.collector_identity(cfg)
+        self.assertNotEqual(identity(args), identity([arg for arg in args if arg != "--host=true"]))
+
+    def test_activity_diagnostic_counts(self):
+        from types import SimpleNamespace
+        t = Tracker(SimpleNamespace(pending=lambda: {G: 1}))
+        for raw in (event(), event(), event(result=-13), event(audited_unknown=1)):
+            t.activity(raw)
+        self.assertEqual(t.health["json_records"], 4)
+        self.assertEqual(t.health["decoded_positive_grants"], 2)
+        self.assertEqual(t.health["first_observations"], 1)
+        self.assertEqual(t.health["unmatched_or_repeat_grants"], 1)
+        self.assertEqual(t.health["nonpositive_records"], 1)
+        self.assertEqual(t.health["invalid_events"], 1)
 
     def test_collector_failed_help_aborts_preflight(self):
         import escheator

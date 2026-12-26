@@ -252,7 +252,7 @@ def policy_digest():
 
 def collector_args(cfg):
     return ["ig", "run", cfg.gadget, "--pull=never", "--auto-mount-filesystems=false",
-            "--denials-only=false", "--collect-kstack=false", "--collect-ustack=false", "-o", "json"]
+            "--host=true", "--denials-only=false", "--collect-kstack=false", "--collect-ustack=false", "-o", "json"]
 
 
 def collector_manifest(cfg):
@@ -280,7 +280,7 @@ def collector_identity(cfg):
     # Probe the exact local invocation. Identity is content-based, not a hash
     # of volatile inspect metadata. Administrator provenance checks still apply.
     command(collector_args(cfg) + ["--help"])
-    return digest(["manifest-and-executable-v1", cfg.gadget, collector_manifest(cfg),
+    return digest(["manifest-and-executable-v2", collector_args(cfg), collector_manifest(cfg),
                    collector_binary_digest(), command(["ig", "version"]).strip()])
 
 
@@ -400,19 +400,27 @@ class Tracker:
         self.store = store
         self.pending = store.pending()
         self.dirty = []
-        self.health = Counter()
+        self.health = Counter({k: 0 for k in ("stdout_bytes", "json_records", "framing_invalid",
+            "invalid_events", "nonpositive_records", "decoded_positive_grants",
+            "first_observations", "unmatched_or_repeat_grants")})
 
     def activity(self, event):
+        self.health["json_records"] += 1
         try:
             grants = positive_grants(event)
         except (ValueError, UnicodeError, RecursionError):
             self.health["invalid_events"] += 1
             return
+        if not grants:
+            self.health["nonpositive_records"] += 1
+        self.health["decoded_positive_grants"] += len(grants)
         for g in grants:
             target = self.pending.pop(g, None)
             if target is not None:
                 self.dirty.append(target)
                 self.health["first_observations"] += 1
+            else:
+                self.health["unmatched_or_repeat_grants"] += 1
 
     def flush(self, *, minutes=0, gap=False):
         completed = self.store.commit(self.dirty, minutes=minutes, gap=gap)
@@ -553,8 +561,10 @@ def live(cfg, directory):
                 chunk = os.read(child.stdout.fileno(), MAX_LINE)
                 if not chunk:
                     raise RuntimeError("Gadget stdout closed; monitoring interrupted")
+                tracker.health["stdout_bytes"] += len(chunk)
                 for event in framer.feed(chunk):
                     tracker.activity(event)
+                tracker.health["framing_invalid"] = framer.invalid
             if child.poll() is not None:
                 raise RuntimeError("Gadget stopped; monitoring interrupted")
             now = time.monotonic()

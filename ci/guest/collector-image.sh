@@ -8,4 +8,4 @@ digest=$(ig image inspect "$GADGET" --extra-info=oci.digest -o json --auto-mount
 printf 'Resolved gadget manifest: %s\n' "$digest"
 test "$digest" = "$GADGET_DIGEST"
 echo 'Check exact local-only invocation in help mode'
-ig run "$GADGET" --pull=never --auto-mount-filesystems=false --denials-only=false --collect-kstack=false --collect-ustack=false -o json --help
+ig run "$GADGET" --pull=never --auto-mount-filesystems=false --host=true --denials-only=false --collect-kstack=false --collect-ustack=false -o json --help
