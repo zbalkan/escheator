@@ -14,11 +14,11 @@ import escheator
 import qualify_live as q
 
 
-def summary(retention=1, remaining=1, review=None, gaps=0, observed=0, reviewed=0, mode='live_audited_only'):
+def summary(retention=1, remaining=1, review=None, gaps=0, observed=0, reviewed=0, mode='live_audited_only', review_gaps=0):
     return {'cycle': {'version': 2, 'unit': 'minutes', 'generation': 'fixture', 'boot_digest': 'boot',
                       'policyload': 1, 'retention': retention, 'remaining': remaining,
                       'cycle': 2 if review else 1, 'gaps': gaps, 'review_cycle': review,
-                      'review_gaps': 0 if review else None},
+                      'review_gaps': review_gaps if review else None},
             'mode': mode, 'inventory_count': 3, 'observed_count': observed, 'pending_count': 3-observed,
             'last_review_count': reviewed, 'last_review_status': 'not_observed' if review else 'not_run',
             'coverage_qualified': False, 'dormant_confirmed': 0, 'automatic_remediation': False}
@@ -36,7 +36,7 @@ def fixtures(positive=True):
     observed = 1 if positive else 0
     return [phase('cycle_1m', summary(), summary(review=1, reviewed=reviewed)),
             phase('restart_before', summary(2, 2), summary(2, 1, observed=observed)),
-            phase('restart_after', summary(2, 1, gaps=2, observed=observed), summary(2, 2, review=1, reviewed=reviewed))]
+            phase('restart_after', summary(2, 1, gaps=2, observed=observed), summary(2, 2, review=1, reviewed=reviewed, review_gaps=2))]
 
 
 class QualificationTests(unittest.TestCase):
@@ -71,6 +71,45 @@ class QualificationTests(unittest.TestCase):
         f = fixtures()
         f[0]['target']['cycle'].pop('boot_digest')
         self.assertFalse(q.evaluate(f)['accounting_pass'])
+
+    def test_reject_inconsistent_cycle_and_review(self):
+        mutations = (
+            ('cycle', 'cycle', 4), ('cycle', 'review_cycle', -1),
+            ('cycle', 'review_gaps', -1), ('cycle', 'review_gaps', None),
+            (None, 'dormant_confirmed', False),
+        )
+        for parent, key, value in mutations:
+            with self.subTest(key=key, value=value):
+                f = fixtures()
+                t = f[0]['target']
+                (t[parent] if parent else t)[key] = value
+                self.assertFalse(q.evaluate(f)['accounting_pass'])
+        initial = summary(review=None, reviewed=1)
+        self.assertFalse(q.valid_summary(initial))
+
+    def test_reject_identity_and_observation_drift_inside_phase(self):
+        for phase_index, snapshot, parent, key, value in (
+                (0, 'target', 'cycle', 'boot_digest', 'rebooted'),
+                (0, 'final', 'cycle', 'policyload', 9),
+                (0, 'initial', None, 'mode', 'live_interrupted'),
+                (1, 'final', None, 'observed_count', 0),
+                (2, 'target', None, 'last_review_count', 3)):
+            with self.subTest(phase=phase_index, snapshot=snapshot, key=key):
+                f = fixtures()
+                t = f[phase_index][snapshot]
+                (t[parent] if parent else t)[key] = value
+                if key == 'observed_count':
+                    t['pending_count'] = t['inventory_count'] - value
+                if key == 'last_review_count':
+                    f[phase_index]['final'][key] = value
+                self.assertFalse(q.evaluate(f)['accounting_pass'])
+
+    def test_reject_duplicate_and_unordered_phases(self):
+        f = fixtures()
+        for phases in (f + [f[-1]], [f[1], f[0], f[2]], f + [dict(f[-1], phase='other')]):
+            with self.subTest(phases=[p['phase'] for p in phases]):
+                self.assertFalse(q.evaluate(phases)['accounting_pass'])
+        self.assertFalse(q.target(summary(2, 2, review=1), 'other'))
 
     def test_phase_watcher_stops_after_target(self):
         with tempfile.TemporaryDirectory() as d:

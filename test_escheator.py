@@ -134,15 +134,13 @@ class UnitTests(unittest.TestCase):
 
 
 @unittest.skipUnless(importlib.util.find_spec("duckdb"),"DuckDB unavailable")
-class PersistenceTests(unittest.TestCase):
+class MemoryStoreTests(unittest.TestCase):
+    """Real SQL and transactions; no filesystem or timing requirements."""
     def setUp(self):
-        self.dir=tempfile.TemporaryDirectory()
-        self.path=Path(self.dir.name)/"db"
-        self.store=Store(self.path)
+        self.store=Store(":memory:")
+        self.addCleanup(self.store.close)
         self.store.initialise("one",{G,H,J},2)
-    def tearDown(self):
-        self.store.close()
-        self.dir.cleanup()
+
     def test_idempotence_and_renew(self):
         t=Tracker(self.store)
         t.activity(event()); t.activity(event())
@@ -165,14 +163,6 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(self.store.state()["remaining"],2)
         self.assertEqual(self.store.state()["gaps"],1)
         self.assertEqual(self.store.summary()["observed_count"],1)
-    def test_restart_preserves_completed_units(self):
-        t=Tracker(self.store); t.activity(event()); t.flush(minutes=1)
-        self.store.close()
-        self.store=Store(self.path)
-        self.assertFalse(self.store.initialise("one",{G,H,J},2))
-        self.assertEqual(self.store.state()["remaining"],1)
-        self.assertEqual(self.store.state()["gaps"],1)
-        self.assertNotIn(G,Tracker(self.store).pending)
     def test_generation_resets(self):
         t=Tracker(self.store); t.activity(event()); t.flush(minutes=1)
         self.assertTrue(self.store.initialise("two",{G,J},2))
@@ -211,6 +201,32 @@ class PersistenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             t.flush(minutes=-1)
 
+    def test_same_boot_reload_resets(self):
+        self.store.initialise("policy",{G,H,J},3,("boot-a",5))
+        Tracker(self.store).flush(minutes=1)
+        self.assertTrue(self.store.initialise("policy",{G,H,J},3,("boot-a",6)))
+        self.assertEqual(self.store.state()["remaining"],3)
+        self.assertEqual(self.store.state()["gaps"],0)
+
+
+@unittest.skipUnless(importlib.util.find_spec("duckdb"),"DuckDB unavailable")
+class PersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.dir=tempfile.TemporaryDirectory()
+        self.path=Path(self.dir.name)/"db"
+        self.store=Store(self.path)
+        self.store.initialise("one",{G,H,J},2)
+    def tearDown(self):
+        self.store.close()
+        self.dir.cleanup()
+    def test_restart_preserves_completed_units(self):
+        t=Tracker(self.store); t.activity(event()); t.flush(minutes=1)
+        self.store.close()
+        self.store=Store(self.path)
+        self.assertFalse(self.store.initialise("one",{G,H,J},2))
+        self.assertEqual(self.store.state()["remaining"],1)
+        self.assertEqual(self.store.state()["gaps"],1)
+        self.assertNotIn(G,Tracker(self.store).pending)
     def test_legacy_state_is_reset_not_interpreted_as_minutes(self):
         self.store.db.execute("UPDATE cycle_state SET version=1, remaining=1")
         self.assertEqual(self.store.state()["unit"],"legacy")
@@ -251,15 +267,16 @@ class PersistenceTests(unittest.TestCase):
         self.assertTrue(self.store.initialise("changed-policy",{G,H,J},3,("boot-c",1)))
         self.assertEqual(self.store.state()["remaining"],3)
 
-    def test_same_boot_reload_resets(self):
-        self.store.initialise("policy",{G,H,J},3,("boot-a",5))
-        Tracker(self.store).flush(minutes=1)
-        self.assertTrue(self.store.initialise("policy",{G,H,J},3,("boot-a",6)))
-        self.assertEqual(self.store.state()["remaining"],3)
-        self.assertEqual(self.store.state()["gaps"],0)
+
+@unittest.skipUnless(importlib.util.find_spec("duckdb"),"DuckDB unavailable")
+class SimulatedObserverTests(unittest.TestCase):
+    """Synthetic collector subprocess with actual observer and file-backed state."""
+    def setUp(self):
+        self.dir=tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
 
     @contextmanager
-    def simulated_host(self, delay=0, lifetime=20, guard=None):
+    def simulated_host(self, delay=0, lifetime=20, guard=None, payload=None):
         import subprocess
         import sys
         import types
@@ -268,9 +285,9 @@ class PersistenceTests(unittest.TestCase):
         fake_guard=guard if guard is not None else {"host":"fixture-host","boot":"fixture","policyload":1,"booleans":{}}
         original_popen=subprocess.Popen
         def fake_child(_args, **kwargs):
-            payload=json.dumps(event())
+            emitted=json.dumps(event()) if payload is None else payload
             return original_popen([sys.executable,"-c",
-                 "import time; time.sleep("+repr(delay)+"); print("+repr(payload)+",flush=True); time.sleep("+repr(lifetime)+")"],**kwargs)
+                 "import os,time; time.sleep("+repr(delay)+"); os.write(1,"+repr((emitted+"\n").encode())+"); time.sleep("+repr(lifetime)+")"],**kwargs)
         escheator.STOP=False
         try:
             with patch.object(escheator,"host_guard",return_value=fake_guard), \
@@ -295,6 +312,68 @@ class PersistenceTests(unittest.TestCase):
             with patch.object(escheator,"publish",side_effect=publish_then_stop):
                 escheator.live(RetentionPolicy(period,("source_t",)),root)
         return json.loads((root/"summary.json").read_text())
+
+    @contextmanager
+    def scripted_time(self, seconds=60):
+        """Advance only at a real readable pipe boundary, without mocking accounting."""
+        import escheator
+        from types import SimpleNamespace
+        now = 0
+        real_selector = escheator.selectors.DefaultSelector
+
+        class TimedSelector:
+            def __init__(self):
+                self.selector = real_selector()
+            def register(self, *args):
+                return self.selector.register(*args)
+            def select(self, timeout):
+                nonlocal now
+                ready = self.selector.select(timeout)
+                if ready:
+                    now += seconds
+                return ready
+            def close(self):
+                self.selector.close()
+
+        with patch.object(escheator, 'time', SimpleNamespace(monotonic=lambda: now)), \
+             patch.object(escheator.selectors, 'DefaultSelector', TimedSelector):
+            yield
+
+    def test_invalid_input_prevents_countdown_but_keeps_verified_positive(self):
+        payload = json.dumps(event()) + "\n" + json.dumps(event(audited_unknown=1))
+        with self.scripted_time():
+            summary = self.simulate_until('1m', lambda state: state['gaps'] > 0, payload=payload)
+        self.assertEqual(summary['cycle']['remaining'], 1)
+        self.assertIsNone(summary['cycle']['review_cycle'])
+        self.assertEqual(summary['observed_count'], 1)
+        self.assertEqual(summary['health_this_process']['invalid_events'], 1)
+        self.assertFalse(summary['coverage_qualified'])
+
+    def test_policy_drift_discards_uncommitted_activity(self):
+        guard = {"host":"host-a","boot":"boot-a","policyload":1,"booleans":{}}
+        changed = {**guard, 'policyload': 2}
+        root = Path(self.dir.name)
+        with self.simulated_host(guard=guard) as escheator, self.scripted_time():
+            with patch.object(escheator, 'host_guard', side_effect=[guard, guard, changed]):
+                with self.assertRaisesRegex(RuntimeError, 'policy/enforcement changed'):
+                    escheator.live(RetentionPolicy('1m', ('source_t',)), root)
+        summary = json.loads((root/'summary.json').read_text())
+        self.assertEqual(summary['mode'], 'live_interrupted')
+        self.assertEqual(summary['observed_count'], 0)
+        self.assertEqual(summary['cycle']['remaining'], 1)
+        self.assertFalse(summary['coverage_qualified'])
+
+    def test_collector_disconnect_is_not_a_completed_review(self):
+        root = Path(self.dir.name)
+        with self.simulated_host(lifetime=0) as escheator, self.scripted_time(seconds=0):
+            with self.assertRaisesRegex(RuntimeError, 'Gadget (stdout closed|stopped)'):
+                escheator.live(RetentionPolicy('1m', ('source_t',)), root)
+        summary = json.loads((root/'summary.json').read_text())
+        self.assertEqual(summary['mode'], 'live_interrupted')
+        self.assertIsNone(summary['cycle']['review_cycle'])
+        self.assertEqual(summary['cycle']['remaining'], 1)
+        self.assertEqual(summary['observed_count'], 0)
+        self.assertFalse(summary['coverage_qualified'])
 
     def test_simulated_live_process_and_graceful_stop(self):
         import threading
@@ -325,17 +404,8 @@ class PersistenceTests(unittest.TestCase):
         self.assertFalse(summary["coverage_qualified"])
 
     def test_live_cycle_completes_on_configured_unit(self):
-        # Drive the accounting clock only after the actual fixture event was processed.
-        # The independent wall-clock test below verifies a real 60-second minute.
-        observed=False
-        original=Tracker.activity
-        def activity(tracker,event):
-            nonlocal observed
-            original(tracker,event)
-            observed=bool(tracker.health["first_observations"])
-        def elapsed(clock,now):
-            return 2 if observed else 0
-        with patch.object(Tracker,"activity",activity), patch.object(MinuteClock,"elapsed",elapsed):
+        # Advance at the real transport boundary; the tracker and clock stay genuine.
+        with self.scripted_time(seconds=120):
             summary=self.simulate_until("2m",lambda state:state["review_cycle"] is not None,delay=0.1)
         self.assertEqual(summary["cycle"]["review_cycle"],1)
         self.assertEqual(summary["metadata"]["retention_period"],"2m")
@@ -358,13 +428,7 @@ class PersistenceTests(unittest.TestCase):
     def test_live_reboot_preserves_completed_minutes_and_host_change_resets(self):
         first_guard={"host":"host-a","boot":"boot-a","policyload":5,"booleans":{}}
         new_guard={**first_guard,"boot":"boot-b","policyload":1}
-        original=Tracker.activity
-        observed=False
-        def activity(tracker,event):
-            nonlocal observed
-            original(tracker,event)
-            observed=bool(tracker.health["first_observations"])
-        with patch.object(Tracker,"activity",activity), patch.object(MinuteClock,"elapsed",lambda c,n: int(observed)):
+        with self.scripted_time():
             first=self.simulate_until("3m",lambda state:state["remaining"]==2,guard=first_guard)
         reboot=self.simulate_until("3m",lambda _:True,guard=new_guard)
         self.assertEqual(reboot["cycle"]["generation"],first["cycle"]["generation"])

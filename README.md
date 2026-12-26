@@ -174,12 +174,29 @@ containers. The simulated collector tests do not represent real Gadget
 qualification. A dedicated enforcing RHEL or Fedora VM remains necessary for
 live tests. No production deployment is performed by CI.
 
-The real-minute simulation is opt-in locally: `ESCHEATOR_REAL_MINUTE=1 .venv/bin/python -m unittest -v test_escheator.PersistenceTests.test_real_minute_simulated_collector`. CI enables it explicitly.
+The real-minute simulation is opt-in locally: `ESCHEATOR_REAL_MINUTE=1 .venv/bin/python -m unittest -v test_escheator.SimulatedObserverTests.test_real_minute_simulated_collector`. CI enables it explicitly.
 
 Outside CI, the packaged-policy tests run only if `ESCHEATOR_TEST_POLICY` is set
 to the path of a compatible binary targeted policy. The workflow explicitly
 requires that file and fails if it is missing; the dependency imports also
 fail if DuckDB or SETools is unavailable.
+
+### Specification-driven tests
+
+The current read-only PoC contract is the retention and inventory specification above. The original qualification IDs below provide traceability; the earlier timestamp/SQLite design is not the oracle for the current cohort algorithm. Passing a row is evidence for its listed scope, not full qualification of the historical requirement.
+
+| Qualification | Executable checks | Boundary |
+|---|---|---|
+| Q01–Q02, FR-02 | `UnitTests`, `PackagedPolicyTests`: bounded expansion, conditions, scope, independent SETools query | Ordinary enabled TE allow tuples only |
+| Q03–Q04, FR-04/06 | `UnitTests`, `CohortContractTests`: explicit positive audited subset, denial, permissive-only result, malformed input, each grant identity component | Real attachment and independent authorised activity need the VM; all authorisation coverage remains unqualified |
+| Q05, Q12, FR-06/12 | `PersistenceTests`, `SimulatedObserverTests`: same-generation restart, boot and host changes, reload, duration equivalence, legacy migration | Real reboot not yet exercised; no reclamation implementation |
+| Q06, FR-05/07, NFR-02/03 | `CohortContractTests`: independent set-based reference evaluator with fixed seeds, repeat observations, mixed positive and non-positive evidence, renewal, long checkpoints, gaps, full review and bounded sample | Cohort accounting, not per-grant sliding inactivity; not a performance benchmark |
+| Q07–Q08, NFR-05/08 | `MemoryStoreTests`, `CohortContractTests`, `PublicCLITests`, `QualificationTests`: real SQL rollback, retry, single-writer lock, gap accounting, rejection of contradictory qualification snapshots | Not a power-loss durability or kernel loss test |
+| FR-08, NFR-01/04 | `PublicCLITests`, `CohortContractTests`: report arithmetic, evidence export, no dormant or remediation claims, bounded candidate sample | No raw telemetry retained in the output; no policy edits |
+| Q09–Q11, Q13–Q14 | Follow-on qualification | Rare workload paths, actual remediation and recovery, full service isolation, operational overhead remain outside these tests |
+
+Use the actual DuckDB `:memory:` connection for the fast SQL/state-machine tests. Do not mock query results to make the accounting pass. File-backed persistence and migrations retain real files across close/reopen; CLI tests invoke the real executable. The simulated observer still uses a real child process emitting fixture NDJSON. The real-minute simulation is deliberately retained as an explicit wall-clock check. The reference model is independent of database IDs, SQL and the decoder. Its assertions compare complete grant identities and published results rather than only counts.
+
 
 ## Disposable VM CI (live qualification)
 

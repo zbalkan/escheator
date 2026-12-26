@@ -22,6 +22,7 @@ import escheator
 
 
 LIMIT = 1024 * 1024
+PHASES = ('cycle_1m', 'restart_before', 'restart_after')
 
 
 def snapshot(path):
@@ -51,17 +52,18 @@ def valid_summary(s):
                 and all(type(c[k]) is int and c[k] >= 0 for k in ('remaining', 'retention', 'cycle', 'gaps', 'policyload'))
                 and 1 <= c['remaining'] <= c['retention'] and c['cycle'] >= 1
                 and isinstance(c['generation'], str) and isinstance(c['boot_digest'], str)
-                and (c['review_cycle'] is None or type(c['review_cycle']) is int)
-                and (c['review_gaps'] is None or type(c['review_gaps']) is int)
+                and ((c['cycle'] == 1 and c['review_cycle'] is None and c['review_gaps'] is None and reviewed == 0)
+                     or (c['cycle'] >= 2 and type(c['review_cycle']) is int and c['review_cycle'] == c['cycle'] - 1
+                         and type(c['review_gaps']) is int and c['review_gaps'] >= 0))
                 and s['last_review_status'] == ('not_run' if c['review_cycle'] is None else 'not_observed')
                 and s['coverage_qualified'] is False and s['automatic_remediation'] is False
-                and s['dormant_confirmed'] == 0)
+                and type(s['dormant_confirmed']) is int and s['dormant_confirmed'] == 0)
     except (KeyError, TypeError, ValueError):
         return False
 
 
 def target(s, phase):
-    if not valid_summary(s) or s.get('mode') != 'live_audited_only':
+    if phase not in PHASES or not valid_summary(s) or s.get('mode') != 'live_audited_only':
         return False
     c = s['cycle']
     if phase == 'restart_before':
@@ -146,13 +148,20 @@ def evaluate(phases):
         name = p['phase']
         ok = (p.get('trigger') == 'target_reached' and not p.get('error_type')
               and valid_summary(first) and target(reached, name) and valid_summary(final)
-              and final.get('mode') == 'live_stopped')
+              and first.get('mode') == 'live_audited_only' and final.get('mode') == 'live_stopped')
         if ok:
             a, b, c = first['cycle'], reached['cycle'], final['cycle']
-            ok = (a['generation'] == b['generation'] == c['generation']
+            ok = (all(a[k] == b[k] == c[k] for k in ('generation', 'boot_digest', 'policyload', 'retention'))
                   and first['inventory_count'] == reached['inventory_count'] == final['inventory_count']
-                  and b['review_cycle'] == c['review_cycle'] and b['remaining'] == c['remaining']
-                  and reached['last_review_count'] == final['last_review_count'] and c['gaps'] > b['gaps'])
+                  and all(b[k] == c[k] for k in ('cycle', 'review_cycle', 'review_gaps', 'remaining'))
+                  and reached['last_review_count'] == final['last_review_count'] and c['gaps'] > b['gaps']
+                  and final['observed_count'] >= reached['observed_count'])
+            if ok and b['review_cycle'] is None:
+                ok = reached['observed_count'] >= first['observed_count'] and b['gaps'] >= a['gaps']
+            elif ok:
+                # Already observed grants in the ending cycle cannot reappear in its review.
+                ok = (b['review_gaps'] >= a['gaps']
+                      and reached['last_review_count'] <= first['inventory_count'] - first['observed_count'])
         if ok and name == 'cycle_1m':
             ok = a['retention'] == a['remaining'] == 1 and a['review_cycle'] is None
         if ok and name == 'restart_before':
@@ -171,7 +180,8 @@ def evaluate(phases):
                       and b['gaps'] > a['gaps'] and old['inventory_count'] == new['inventory_count']
                       and old['observed_count'] == new['observed_count'])
     checks['restart_continuity'] = continuity
-    complete = all(checks.get(p, False) for p in ('cycle_1m', 'restart_before', 'restart_after', 'restart_continuity'))
+    complete = (tuple(p['phase'] for p in phases) == PHASES
+                and all(checks.get(p, False) for p in (*PHASES, 'restart_continuity')))
     completed_reviews = [p['target'] for p in phases if checks.get(p['phase']) and p['phase'] != 'restart_before']
     observed = any(s['last_review_count'] < s['inventory_count'] for s in completed_reviews)
     return {'checks': checks, 'accounting_pass': complete, 'positive_activity_observed': observed,

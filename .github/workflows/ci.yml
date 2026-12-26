@@ -51,16 +51,20 @@ jobs:
           .venv/bin/python -m pip install -r requirements.txt
           .venv/bin/python -c 'import sys, duckdb, setools; print(sys.version, duckdb.__version__, setools.__version__)'
           rpm -q python3-setools setools-console selinux-policy-targeted systemd
-      - name: Syntax and existing PoC tests
+      - name: Syntax and pure unit contracts
         run: |
-          .venv/bin/python -m compileall -q escheator.py test_escheator.py test_functional.py test_fedora_policy.py qualify_live.py test_qualify_live.py
-          .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator
+          .venv/bin/python -m compileall -q escheator.py test_escheator.py test_functional.py test_fedora_policy.py qualify_live.py test_qualify_live.py test_specification.py
+          .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.UnitTests test_functional.ExtendedUnitTests test_qualify_live
+      - name: In-memory DuckDB specification and accounting contracts
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.MemoryStoreTests test_specification
+      - name: File-backed persistence and public CLI functionality
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.PersistenceTests test_functional.PublicCLITests
+      - name: Simulated observer process and lifecycle
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.SimulatedObserverTests
       - name: Real one-minute retention cycle (synthetic collector)
         env:
           ESCHEATOR_REAL_MINUTE: "1"
-        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.PersistenceTests.test_real_minute_simulated_collector
-      - name: Expanded unit and CLI functionality tests
-        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_functional test_qualify_live
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.SimulatedObserverTests.test_real_minute_simulated_collector
       - name: Real distribution policy (offline)
         run: |
           export ESCHEATOR_TEST_POLICY
@@ -78,4 +82,4 @@ jobs:
       - name: Record qualification boundary
         run: |
           echo '### Qualification' >> "$GITHUB_STEP_SUMMARY"
-          echo 'Unit, real DuckDB, CLI, simulated observer (including real one-minute countdown) and packaged binary policy tests. Systemd syntax only. Host SELinux enforcement and live Inspektor Gadget are not exercised in this unprivileged container.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Unit, real in-memory DuckDB/reference model, file-backed persistence, CLI, simulated observer (including real one-minute countdown) and packaged binary policy tests. Systemd syntax only. Host SELinux enforcement and live Inspektor Gadget are not exercised in this unprivileged container.' >> "$GITHUB_STEP_SUMMARY"
