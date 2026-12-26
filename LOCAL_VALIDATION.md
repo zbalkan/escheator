@@ -9,3 +9,9 @@ Host: Debian GNU/Linux 13, Linux 6.18.64 x86_64, Python 3.12.16; DuckDB 1.5.6 in
 - systemd-analyze verify exited 0 after substituting the available local Python executable for the deployment-specific path in a temporary copy. Actual service execution, its privilege restrictions and RHEL image-store compatibility were not tested.
 - No live RHEL/SETools/Gadget qualification was performed. Python 3.9 compatibility is a design target, not a tested runtime.
 - No code, packages, SELinux policy or configuration was deployed to the user's host; no repository or upstream change was made.
+
+## Retention-duration PoC validation — 2026-12-26
+
+Python 3.12.16, DuckDB 1.5.6, Debian test environment. The quick suite ran 45 tests: 41 passed, three offline distribution-policy tests and the opt-in real-minute simulation were skipped. Python compilation and systemd unit syntax verification passed. The suite includes an intentional two-second synthetic collector delay, real DuckDB legacy-schema migration, canonical-duration equivalence, checkpoint drift, large elapsed intervals, verified reboot continuity, same-boot reload and different-host invalidation, and interruption on detected shutdown drift.
+
+The real-minute test runs separately in each CI job with a synthetic NDJSON child. A development run completed in 60.8 seconds; the final branch must pass the matrix independently. The older section above remains the original validation record. Distribution test results are recorded by GitHub Actions, not inferred from the local run. Neither the local tests nor container CI exercise live SELinux authorisations or an attached Gadget.

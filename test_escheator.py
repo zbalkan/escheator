@@ -1,12 +1,14 @@
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from collections import namedtuple
+from contextlib import contextmanager
 from escheator import (Grant, RetentionPolicy, positive_grants, expand_inventory,
-    parse_booleans, Store, Tracker, DayClock, Framer, atomic_summary, demo, evidence, load_config)
+    parse_booleans, Store, Tracker, MinuteClock, Framer, atomic_summary, demo, evidence, load_config, parse_period)
 
 G=Grant("source_t","target_t","file","read")
 H=Grant("source_t","target_t","file","write")
@@ -48,17 +50,37 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(f.invalid,2)
         self.assertLessEqual(len(f.buffer),65536)
 
-    def test_clock_never_catches_up(self):
-        c=DayClock(0,10)
-        self.assertFalse(c.ready(9))
-        self.assertTrue(c.ready(100))
-        c.reset(100)
-        self.assertFalse(c.ready(100))
+    def test_clock_accumulates_complete_minutes_without_drift(self):
+        c=MinuteClock(0)
+        self.assertEqual(c.elapsed(59),0)
+        total=0
+        for now in range(65,3901,65):
+            minutes=c.elapsed(now)
+            total+=minutes
+            c.advance(minutes)
+        self.assertEqual(total,65)
+        self.assertEqual(c.elapsed(3959),0)
+        self.assertEqual(c.elapsed(3960),1)
+
+    def test_clock_discards_partial_interval_on_gap(self):
+        c=MinuteClock(0)
+        self.assertEqual(c.elapsed(125),2)
+        c.reset(125)
+        self.assertEqual(c.elapsed(184),0)
+        self.assertEqual(c.elapsed(185),1)
 
     def test_config(self):
-        self.assertEqual(RetentionPolicy(90,("source_t",)).retention_days,90)
-        for args in ((0,("source_t",)),(90,()),(True,("source_t",)),(90,("source_t","source_t"))):
+        self.assertEqual(RetentionPolicy("90d",("source_t",)).retention_period,"90d")
+        for args in (("0d",("source_t",)),("90d",()),(90,("source_t",)),("90d",("source_t","source_t"))):
             with self.assertRaises(ValueError): RetentionPolicy(*args)
+
+    def test_retention_period(self):
+        for raw,expected in (("30d",43200),("1h",60),("1m",1),("24h",1440),("1d",1440),
+                             ("3650d",5256000),("87600h",5256000),("5256000m",5256000)):
+            with self.subTest(raw=raw): self.assertEqual(parse_period(raw),expected)
+        for raw in (None,90,True,"","90","d","0d","01d","-1d","1.5h","1D","1M","1s","1w",
+                    "1 d"," 1d","1d\n","1d12h","\u0661d","3651d","87601h","5256001m"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError): parse_period(raw)
 
     def test_boolean_parser(self):
         self.assertEqual(parse_booleans("a --> on\nb --> off\n"),{"a":True,"b":False})
@@ -106,9 +128,9 @@ class PersistenceTests(unittest.TestCase):
         t.activity(event()); t.activity(event())
         self.assertEqual(len(t.dirty),1)
         self.assertEqual(len(t.pending),2)
-        self.assertFalse(t.flush(day=True))
+        self.assertFalse(t.flush(minutes=1))
         self.assertEqual(self.store.state()["remaining"],1)
-        self.assertTrue(t.flush(day=True))
+        self.assertTrue(t.flush(minutes=1))
         s=self.store.summary()
         self.assertEqual(s["last_review_count"],2)
         self.assertEqual(s["last_review_status"],"not_observed")
@@ -119,12 +141,12 @@ class PersistenceTests(unittest.TestCase):
     def test_gap_does_not_decrement(self):
         t=Tracker(self.store)
         t.activity(event())
-        t.flush(day=True,gap=True)
+        t.flush(minutes=1,gap=True)
         self.assertEqual(self.store.state()["remaining"],2)
         self.assertEqual(self.store.state()["gaps"],1)
         self.assertEqual(self.store.summary()["observed_count"],1)
-    def test_restart_preserves_completed_days(self):
-        t=Tracker(self.store); t.activity(event()); t.flush(day=True)
+    def test_restart_preserves_completed_units(self):
+        t=Tracker(self.store); t.activity(event()); t.flush(minutes=1)
         self.store.close()
         self.store=Store(self.path)
         self.assertFalse(self.store.initialise("one",{G,H,J},2))
@@ -132,7 +154,7 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(self.store.state()["gaps"],1)
         self.assertNotIn(G,Tracker(self.store).pending)
     def test_generation_resets(self):
-        t=Tracker(self.store); t.activity(event()); t.flush(day=True)
+        t=Tracker(self.store); t.activity(event()); t.flush(minutes=1)
         self.assertTrue(self.store.initialise("two",{G,J},2))
         self.assertEqual(self.store.state()["remaining"],2)
         self.assertEqual(set(self.store.pending()),{G,J})
@@ -147,23 +169,89 @@ class PersistenceTests(unittest.TestCase):
 
     def test_inventory_mismatch_rejected(self):
         with self.assertRaises(ValueError): self.store.initialise("one",{G,J},2)
-    def test_simulated_live_process_and_graceful_stop(self):
+    def test_delayed_checkpoint_completes_only_one_cycle(self):
+        t=Tracker(self.store)
+        t.activity(event())
+        self.assertTrue(t.flush(minutes=20))
+        s=self.store.summary()
+        self.assertEqual(s["cycle"]["cycle"],2)
+        self.assertEqual(s["cycle"]["remaining"],2)
+        self.assertEqual(s["last_review_count"],2)
+        self.assertEqual(s["cycle"]["unit"],"minutes")
+        self.assertFalse(s["coverage_qualified"])
+
+    def test_multiple_minutes_and_gap(self):
+        self.store.initialise("long",{G,H,J},10)
+        t=Tracker(self.store)
+        self.assertFalse(t.flush(minutes=3))
+        self.assertEqual(self.store.state()["remaining"],7)
+        self.assertFalse(t.flush(minutes=6,gap=True))
+        self.assertEqual(self.store.state()["remaining"],7)
+        self.assertEqual(self.store.state()["gaps"],1)
+        with self.assertRaises(ValueError):
+            t.flush(minutes=-1)
+
+    def test_legacy_state_is_reset_not_interpreted_as_minutes(self):
+        self.store.db.execute("UPDATE cycle_state SET version=1, remaining=1")
+        self.assertEqual(self.store.state()["unit"],"legacy")
+        self.store.close()
+        self.store=Store(self.path)
+        self.assertTrue(self.store.initialise("one",{G,H,J},2))
+        self.assertEqual(self.store.state()["version"],2)
+        self.assertEqual(self.store.state()["remaining"],2)
+        self.assertEqual(self.store.state()["unit"],"minutes")
+
+    def test_migrate_original_schema(self):
+        import duckdb
+        path=Path(self.dir.name)/"old.duckdb"
+        with duckdb.connect(str(path)) as db:
+            db.execute("CREATE TABLE cycle_state(version INTEGER, generation VARCHAR, retention INTEGER, remaining INTEGER, cycle BIGINT, gaps BIGINT, review_cycle BIGINT, review_gaps BIGINT)")
+            db.execute("INSERT INTO cycle_state VALUES (1,'one',90,1,1,0,NULL,NULL)")
+        old=Store(path)
+        try:
+            self.assertTrue(old.initialise("one",{G,H,J},129600))
+            self.assertEqual(old.state()["remaining"],129600)
+            self.assertEqual(old.state()["version"],2)
+        finally:
+            old.close()
+
+    def test_reboot_resumes_only_matching_inventory_and_policy(self):
+        self.store.initialise("policy",{G,H,J},3,("boot-a",5))
+        t=Tracker(self.store)
+        t.activity(event())
+        t.flush(minutes=1)
+        self.store.close()
+        self.store=Store(self.path)
+        self.assertFalse(self.store.initialise("policy",{G,H,J},3,("boot-b",1)))
+        self.assertEqual(self.store.state()["remaining"],2)
+        self.assertEqual(self.store.state()["gaps"],1)
+        self.assertNotIn(G,Tracker(self.store).pending)
+        with self.assertRaises(ValueError):
+            self.store.initialise("policy",{G,J},3,("boot-c",1))
+        self.assertTrue(self.store.initialise("changed-policy",{G,H,J},3,("boot-c",1)))
+        self.assertEqual(self.store.state()["remaining"],3)
+
+    def test_same_boot_reload_resets(self):
+        self.store.initialise("policy",{G,H,J},3,("boot-a",5))
+        Tracker(self.store).flush(minutes=1)
+        self.assertTrue(self.store.initialise("policy",{G,H,J},3,("boot-a",6)))
+        self.assertEqual(self.store.state()["remaining"],3)
+        self.assertEqual(self.store.state()["gaps"],0)
+
+    @contextmanager
+    def simulated_host(self, delay=0, lifetime=20, guard=None):
         import subprocess
         import sys
-        import threading
         import types
         import escheator
         # A benign synthetic NDJSON child; no real collector or host policy access.
-        root=Path(self.dir.name)
-        fake_guard={"boot":"fixture","policyload":1,"booleans":{}}
+        fake_guard=guard if guard is not None else {"host":"fixture-host","boot":"fixture","policyload":1,"booleans":{}}
         original_popen=subprocess.Popen
         def fake_child(_args, **kwargs):
             payload=json.dumps(event())
             return original_popen([sys.executable,"-c",
-                 "import time; print("+repr(payload)+",flush=True); time.sleep(20)"],**kwargs)
-        cfg=RetentionPolicy(2,("source_t",),checkpoint_seconds=5)
+                 "import time; time.sleep("+repr(delay)+"); print("+repr(payload)+",flush=True); time.sleep("+repr(lifetime)+")"],**kwargs)
         escheator.STOP=False
-        timer=threading.Timer(0.5,escheator.signal_stop)
         try:
             with patch.object(escheator,"host_guard",return_value=fake_guard), \
                  patch.object(escheator,"collector_identity",return_value="fixture"), \
@@ -172,18 +260,130 @@ class PersistenceTests(unittest.TestCase):
                  patch.object(escheator.os,"geteuid",return_value=0), \
                  patch.object(escheator.subprocess,"Popen",side_effect=fake_child), \
                  patch.dict(sys.modules,{"setools":types.SimpleNamespace(__version__="fixture")}):
-                timer.start()
-                escheator.live(cfg,root)
-            summary=json.loads((root/"summary.json").read_text())
-            self.assertEqual(summary["mode"],"live_stopped")
-            self.assertEqual(summary["observed_count"],1)
-            self.assertEqual(summary["pending_count"],2)
-            self.assertEqual(summary["cycle"]["remaining"],2)
-            self.assertFalse(summary["coverage_qualified"])
+                yield escheator
         finally:
-            timer.cancel()
-            timer.join()
             escheator.STOP=False
+
+    def simulate_until(self,period,stop_when,**host):
+        root=Path(self.dir.name)
+        with self.simulated_host(**host) as escheator:
+            original_publish=escheator.publish
+            def publish_then_stop(store,*args):
+                original_publish(store,*args)
+                if stop_when(store.state()):
+                    escheator.signal_stop()
+            with patch.object(escheator,"publish",side_effect=publish_then_stop):
+                escheator.live(RetentionPolicy(period,("source_t",)),root)
+        return json.loads((root/"summary.json").read_text())
+
+    def test_simulated_live_process_and_graceful_stop(self):
+        import threading
+        root=Path(self.dir.name)
+        cfg=RetentionPolicy("2d",("source_t",),checkpoint_seconds=5)
+        with self.simulated_host(delay=2) as escheator:
+            original=Tracker.activity
+            received=threading.Event()
+            def activity_then_stop(tracker,event):
+                original(tracker,event)
+                if tracker.health["first_observations"]:
+                    received.set()
+                    escheator.signal_stop()
+            timer=threading.Timer(15,escheator.signal_stop)
+            try:
+                with patch.object(Tracker,"activity",activity_then_stop):
+                    timer.start()
+                    escheator.live(cfg,root)
+            finally:
+                timer.cancel()
+                timer.join()
+            self.assertTrue(received.is_set(),"synthetic event did not arrive before timeout")
+        summary=json.loads((root/"summary.json").read_text())
+        self.assertEqual(summary["mode"],"live_stopped")
+        self.assertEqual(summary["observed_count"],1)
+        self.assertEqual(summary["pending_count"],2)
+        self.assertEqual(summary["cycle"]["remaining"],2880)
+        self.assertFalse(summary["coverage_qualified"])
+
+    def test_live_cycle_completes_on_configured_unit(self):
+        # Drive the accounting clock only after the actual fixture event was processed.
+        # The independent wall-clock test below verifies a real 60-second minute.
+        observed=False
+        original=Tracker.activity
+        def activity(tracker,event):
+            nonlocal observed
+            original(tracker,event)
+            observed=bool(tracker.health["first_observations"])
+        def elapsed(clock,now):
+            return 2 if observed else 0
+        with patch.object(Tracker,"activity",activity), patch.object(MinuteClock,"elapsed",elapsed):
+            summary=self.simulate_until("2m",lambda state:state["review_cycle"] is not None,delay=0.1)
+        self.assertEqual(summary["cycle"]["review_cycle"],1)
+        self.assertEqual(summary["metadata"]["retention_period"],"2m")
+        self.assertEqual(summary["metadata"]["retention_minutes"],2)
+        self.assertEqual(summary["last_review_count"],2)
+        self.assertEqual(summary["pending_count"],3)
+        self.assertFalse(summary["coverage_qualified"])
+
+    def test_equivalent_periods_preserve_generation_different_period_resets(self):
+        immediately=lambda _:True
+        first=self.simulate_until("1d",immediately)
+        same=self.simulate_until("24h",immediately)
+        changed=self.simulate_until("30m",immediately)
+        self.assertEqual(same["cycle"]["generation"],first["cycle"]["generation"])
+        self.assertGreater(same["cycle"]["gaps"],first["cycle"]["gaps"])
+        self.assertNotEqual(changed["cycle"]["generation"],first["cycle"]["generation"])
+        self.assertEqual(changed["cycle"]["retention"],30)
+        self.assertEqual(changed["cycle"]["gaps"],first["cycle"]["gaps"])
+
+    def test_live_reboot_preserves_completed_minutes_and_host_change_resets(self):
+        first_guard={"host":"host-a","boot":"boot-a","policyload":5,"booleans":{}}
+        new_guard={**first_guard,"boot":"boot-b","policyload":1}
+        original=Tracker.activity
+        observed=False
+        def activity(tracker,event):
+            nonlocal observed
+            original(tracker,event)
+            observed=bool(tracker.health["first_observations"])
+        with patch.object(Tracker,"activity",activity), patch.object(MinuteClock,"elapsed",lambda c,n: int(observed)):
+            first=self.simulate_until("3m",lambda state:state["remaining"]==2,guard=first_guard)
+        reboot=self.simulate_until("3m",lambda _:True,guard=new_guard)
+        self.assertEqual(reboot["cycle"]["generation"],first["cycle"]["generation"])
+        self.assertEqual(reboot["cycle"]["remaining"],2)
+        self.assertGreater(reboot["cycle"]["gaps"],first["cycle"]["gaps"])
+        self.assertEqual(reboot["observed_count"],1)
+        copied=self.simulate_until("3m",lambda _:True,guard={**new_guard,"host":"host-b"})
+        self.assertNotEqual(copied["cycle"]["generation"],reboot["cycle"]["generation"])
+        self.assertEqual(copied["cycle"]["remaining"],3)
+        self.assertEqual(copied["observed_count"],0)
+
+    def test_shutdown_policy_drift_reports_interruption(self):
+        root=Path(self.dir.name)
+        guard={"host":"host-a","boot":"boot-a","policyload":1,"booleans":{}}
+        changed={**guard,"policyload":2}
+        with self.simulated_host(guard=guard) as escheator:
+            original=escheator.publish
+            def stop_after_publish(*args):
+                original(*args)
+                escheator.signal_stop()
+            with patch.object(escheator,"host_guard",side_effect=[guard,guard,changed]), \
+                 patch.object(escheator,"publish",side_effect=stop_after_publish):
+                with self.assertRaisesRegex(RuntimeError,"during shutdown"):
+                    escheator.live(RetentionPolicy("1m",("source_t",)),root)
+        summary=json.loads((root/"summary.json").read_text())
+        self.assertEqual(summary["mode"],"live_interrupted")
+        self.assertFalse(summary["coverage_qualified"])
+        self.assertEqual(summary["cycle"]["remaining"],1)
+
+    @unittest.skipUnless(os.environ.get("ESCHEATOR_REAL_MINUTE")=="1", "opt-in real-minute simulation")
+    def test_real_minute_simulated_collector(self):
+        import time
+        started=time.monotonic()
+        summary=self.simulate_until("1m",lambda state:state["review_cycle"] is not None,lifetime=100)
+        self.assertGreaterEqual(time.monotonic()-started,60)
+        self.assertEqual(summary["cycle"]["review_cycle"],1)
+        self.assertEqual(summary["last_review_count"],2)
+        self.assertEqual(summary["pending_count"],3)
+        self.assertFalse(summary["coverage_qualified"])
 
     def test_evidence(self):
         import zipfile

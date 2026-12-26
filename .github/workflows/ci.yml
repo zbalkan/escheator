@@ -55,6 +55,10 @@ jobs:
         run: |
           .venv/bin/python -m compileall -q escheator.py test_escheator.py test_functional.py test_fedora_policy.py
           .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator
+      - name: Real one-minute retention cycle (synthetic collector)
+        env:
+          ESCHEATOR_REAL_MINUTE: "1"
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.PersistenceTests.test_real_minute_simulated_collector
       - name: Expanded unit and CLI functionality tests
         run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_functional
       - name: Real distribution policy (offline)
@@ -74,4 +78,4 @@ jobs:
       - name: Record qualification boundary
         run: |
           echo '### Qualification' >> "$GITHUB_STEP_SUMMARY"
-          echo 'Unit, real DuckDB, CLI, simulated observer and packaged binary policy tests. Systemd syntax only. Host SELinux enforcement and live Inspektor Gadget are not exercised in this unprivileged container.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Unit, real DuckDB, CLI, simulated observer (including real one-minute countdown) and packaged binary policy tests. Systemd syntax only. Host SELinux enforcement and live Inspektor Gadget are not exercised in this unprivileged container.' >> "$GITHUB_STEP_SUMMARY"

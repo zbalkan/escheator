@@ -1,6 +1,7 @@
 # PoC only: select concrete SELinux subject types that you have approved.
 source_types = ["sshd_t"]
-retention_days = 90
+# <number><unit>: d = days, h = hours, m = minutes. Use short periods such as "1m" for tests only.
+retention_period = "90d"
 max_grants = 250000
 checkpoint_seconds = 30
 

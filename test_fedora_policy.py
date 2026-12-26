@@ -25,7 +25,7 @@ class PackagedPolicyTests(unittest.TestCase):
             raise AssertionError("configured policy fixture does not exist")
         cls.policy = setools.SELinuxPolicy(str(cls.policy_path))
         cls.booleans = {str(b): bool(b.state) for b in cls.policy.bools()}
-        cls.cfg = RetentionPolicy(90, ("sshd_t",), max_grants=250000)
+        cls.cfg = RetentionPolicy("90d", ("sshd_t",), max_grants=250000)
 
     def test_real_inventory_matches_source_filtered_query(self):
         with patch.object(self.setools, "SELinuxPolicy", return_value=self.policy):
@@ -59,7 +59,7 @@ class PackagedPolicyTests(unittest.TestCase):
     def test_unknown_scope_rejected(self):
         with patch.object(self.setools, "SELinuxPolicy", return_value=self.policy):
             with self.assertRaisesRegex(ValueError, "concrete policy types"):
-                inventory(RetentionPolicy(90, ("escheator_nonexistent_fixture_type_t",)),
+                inventory(RetentionPolicy("90d", ("escheator_nonexistent_fixture_type_t",)),
                           self.booleans)
 
     def test_missing_runtime_boolean_rejected(self):

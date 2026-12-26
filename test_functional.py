@@ -20,14 +20,21 @@ class ExtendedUnitTests(unittest.TestCase):
     def test_validate_config_unknown_fields(self):
         with tempfile.TemporaryDirectory() as d:
             config = Path(d) / "config.toml"
-            config.write_text('retention_days=90\nsource_types=["source_t"]\nautomatic_remediation=true\n')
-            with self.assertRaises(ValueError):
+            config.write_text('retention_period="90d"\nsource_types=["source_t"]\nautomatic_remediation=true\n')
+            with self.assertRaisesRegex(ValueError, "automatic_remediation"):
+                load_config(config)
+
+    def test_legacy_config_reports_migration(self):
+        with tempfile.TemporaryDirectory() as d:
+            config=Path(d)/"config.toml"
+            config.write_text('retention_days=90\nsource_types=["source_t"]\n')
+            with self.assertRaisesRegex(ValueError, 'retention_days.*retention_period'):
                 load_config(config)
 
     def test_config_uses_explicit_scope(self):
         config = load_config(HERE / "escheator.toml")
         self.assertEqual(config.source_types, ("sshd_t",))
-        self.assertEqual(config.retention_days, 90)
+        self.assertEqual(config.retention_period, "90d")
 
     def test_multiple_allowed_bits_are_audited_subset(self):
         self.assertEqual(set(positive_grants(event(requested=7, audited=3,
@@ -89,7 +96,7 @@ class PublicCLITests(unittest.TestCase):
 
     def test_invalid_config_blocks_live_before_host_access(self):
         config = self.root / "invalid.toml"
-        config.write_text('retention_days=0\nsource_types=["source_t"]\n')
+        config.write_text('retention_period="0d"\nsource_types=["source_t"]\n')
         run = self.cli("--live", "--config", config)
         self.assertEqual(run.returncode, 1)
         summary = json.loads((self.state / "summary.json").read_text())
@@ -136,7 +143,7 @@ class PublicCLITests(unittest.TestCase):
             tracker = Tracker(store)
             tracker.activity(event())
             tracker.activity(event(audited_unknown=1))
-            self.assertTrue(tracker.flush(day=True))
+            self.assertTrue(tracker.flush(minutes=1))
             report = store.summary()
             self.assertEqual(report["last_review_count"], 2)
             self.assertFalse(report["coverage_qualified"])

@@ -26,13 +26,17 @@ flowchart TD
     H --> I["journald and summary.json"]
 ```
 
-One process owns the database. A full, deduplicated scoped inventory remains durable. Pending grants are keyed by identity, mapped to persistent integer IDs; first observations remove candidates in expected O(1) time and stage only dirty IDs. Frequently repeated events do not produce additional database modifications. Dirty IDs and daily countdown transitions are committed atomically. The complete pending set is renewed at cycle completion. DuckDB's vectorised scans support periodic summaries; no per-event SQL, sliding window or per-grant timestamp exists.
+One process owns the database. A full, deduplicated scoped inventory remains durable. Pending grants are keyed by identity, mapped to persistent integer IDs; first observations remove candidates in expected O(1) time and stage only dirty IDs. Frequently repeated events do not produce additional database modifications. Dirty IDs and minute countdown transitions are committed atomically. The complete pending set is renewed at cycle completion. DuckDB's vectorised scans support periodic summaries; no per-event SQL, sliding window or per-grant timestamp exists.
 
 ### Retention semantics
 
-One cohort shares the configured number of days. A day is 24 elapsed monotonic hours of the *running audit-only observer*, excluding a suspended machine's monotonic clock pause. There is no calendar catch-up. The process must remain running for a complete day before subtracting one; malformed/schema-mismatched input invalidates the partial day. A restart discards the partial day, preserves completed days and records a gap if the policy/collector generation is unchanged. For a changed generation, the inventory and cycle restart and the old review is cleared. Even a gap-free cycle does not qualify coverage: the existing Gadget's input is audited-only and there is no verified kernel loss indicator or readiness handshake. The countdown therefore measures operational observation days, not proven absence of activity.
+One cohort shares `retention_period`, a positive whole number followed by `d` (days), `h` (hours) or `m` (minutes, not months). The maximum is `3650d`; `90d` is the example default. All values are normalised to minutes: `24h` and `1d` are identical. The previous `retention_days` key is no longer accepted; replace `retention_days = 90` with `retention_period = "90d"` (adjust the number as needed).
 
-Policy-generation identity includes current policy hash, Boolean state, policyload counter, boot ID, configured subject scope, local collector identity and application version. Endpoint checks are deliberately conservative. Transient state changes not represented by the sampled indicators, collector loss and buffering cannot be ruled out. On detected state drift or collector failure the process stops; uncommitted observations are discarded, and the next start requalifies its inventory.
+The countdown measures complete monotonic minutes of the *running audit-only observer*, excluding system suspend. Late checkpoints account for all complete minutes, preserving the fractional remainder between checkpoints. Malformed/schema-mismatched input invalidates the interval since the last accounted boundary; no elapsed minutes are credited for that interval. At cycle completion, the current evidence batch belongs to the ending cycle. Excess elapsed time is discarded so a delayed checkpoint never manufactures multiple reviews. A stop or restart discards the partial minute and records a gap; there is no calendar or downtime catch-up.
+
+The database stores whole-minute retention and remaining values (cycle-state version 2, `unit: "minutes"` in reports). Existing version-1 state restarts once, rather than silently reinterpreting old day counts. Back up or export any historical report before updating. A changed duration, policy, Boolean state, scope, collector identity, or application/state version restarts the inventory and clears the old review. Equivalent duration strings do not reset it.
+
+Policy-generation identity is separate from the observation session. On a new boot, the application reconstructs the inventory and can resume completed minutes only if the host identity, policy bytes, Boolean state, collector, scope, retention and exact inventory still match; a reboot remains a gap. A change to the policyload counter within the same boot resets the cycle, even if the policy content returns to its former value. Live endpoint checks remain conservative: on detected drift or collector failure the process stops and discards uncommitted observations. Transient changes, collector loss and buffering cannot be ruled out. Even a gap-free cycle does not qualify coverage: the existing Gadget's input is audited-only and there is no verified kernel loss indicator or readiness handshake. The countdown measures operational observation time, not proven absence of activity.
 
 Reports retain the count and up to 100 example pending grants from the last completed cycle, in addition to the complete last review IDs in DuckDB. Only the latest cycle is retained. The report is replaced atomically. Audit event records, paths, PIDs and stacks are not retained. The positive decoder requires resolved permission names, consistent bitmasks, successful result, no denied bits and non-truncated full contexts. Schema drift is rejected, not silently mapped.
 
@@ -71,7 +75,7 @@ Use the distribution's supported SETools packages if the import fails. The appli
 .venv/bin/python escheator.py --demo --state-dir ./demo-state
 ```
 
-The example contains read, write and getattr, observes read twice, and advances two synthetic days. The report must show 3 inventory grants, 2 not-observed candidates in the completed cycle, 3 pending grants in the new cycle, and 0 confirmed dormant. The synthetic and live database paths are explicitly separated.
+The example contains read, write and getattr, observes read twice, and advances two synthetic minutes. The report must show 3 inventory grants, 2 not-observed candidates in the completed cycle, 3 pending grants in the new cycle, and 0 confirmed dormant. The synthetic and live database paths are explicitly separated.
 
 Run the included tests:
 
@@ -81,7 +85,7 @@ Run the included tests:
 
 ### RHEL foreground experiment
 
-Edit `escheator.toml`, select one or a few concrete approved subject types, and set a retention period. Keep max_grants bounded and start with a single domain. Select a reviewed, preferably immutable local gadget reference. The runner verifies required local/no-auto-mount options and attempts local metadata inspection; the preflight stops if this is unsupported.
+Edit `escheator.toml`, select one or a few concrete approved subject types, and set `retention_period`. A short value such as `"1m"` exercises the countdown quickly but is not evidence that a grant is unnecessary. Keep max_grants bounded and start with a single domain. Select a reviewed, preferably immutable local gadget reference. The runner verifies required local/no-auto-mount options and attempts local metadata inspection; the preflight stops if this is unsupported.
 
 ```sh
 sudo .venv/bin/python escheator.py --live --config escheator.toml --state-dir /var/lib/escheator-lab
@@ -127,7 +131,7 @@ For the foreground experiment use /var/lib/escheator-lab instead, or ./demo-stat
 
 ## 3. Local validation and outstanding tests
 
-The included unit and simulated integration tests cover schema and positive-only decoding, malformed framing, inventory expansion and conditions, configuration validation, daily countdowns, duplicate observations, persistence, generation reset, restart handling, gap handling, synthetic collector shutdown and dated evidence export. All 17 passed using DuckDB 1.5.6 on Python 3.12.16 / Debian. The simulated collector emits only fixture NDJSON. This is not a real kernel or Gadget test.
+The included unit and simulated integration tests cover schema and positive-only decoding, malformed framing, inventory expansion and conditions, configuration validation, canonical minute countdowns, delayed checkpoints, duplicate observations, persistence, legacy state migration, generation reset, restart and reboot handling, gap handling, synchronised synthetic collector shutdown and dated evidence export. The simulated collector emits only fixture NDJSON. See `LOCAL_VALIDATION.md` for dated local results and the Actions runs for current CI results. This is not a real kernel or Gadget test.
 
 RHEL deployment, pinned local Gadget image compatibility, distro SETools version, exact positive-event schema, actual overhead, trace loss, kernel cache-hit coverage and readiness remain unqualified. The current detector never marks a grant dormant. Candidate reporting at the end of a retention cycle is explicitly a list of unobserved permissions within an audited-only subset. Before a production pilot, establish acceptable overhead, rollback and service isolation in a lab; collect production observation only with administrative approval.
 
@@ -148,11 +152,13 @@ No licensing decision is imposed in this experimental bundle; choose an appropri
 GitHub Actions runs on Fedora 44 and CentOS Stream 9 userlands using ordinary,
 unprivileged job containers. Each matrix job installs the distro SETools and
 targeted policy, executes the unit and CLI functional suites, exercises the
-real compiled policy **offline** and checks the systemd unit syntax. CI must
+real compiled policy **offline**, runs a real 60-second retention cycle using a synthetic collector and checks the systemd unit syntax. CI must
 not attach eBPF to the host, change SELinux state, load policy or use privileged
 containers. The simulated collector tests do not represent real Gadget
 qualification. A dedicated enforcing RHEL or Fedora VM remains necessary for
 live tests. No production deployment is performed by CI.
+
+The real-minute simulation is opt-in locally: `ESCHEATOR_REAL_MINUTE=1 .venv/bin/python -m unittest -v test_escheator.PersistenceTests.test_real_minute_simulated_collector`. CI enables it explicitly.
 
 Outside CI, the packaged-policy tests run only if `ESCHEATOR_TEST_POLICY` is set
 to the path of a compatible binary targeted policy. The workflow explicitly

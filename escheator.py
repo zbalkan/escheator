@@ -25,12 +25,16 @@ from pathlib import Path
 from typing import NamedTuple
 
 VERSION = "0.1.0"
-DAY = 86400
+STATE_VERSION = 2
+MINUTE_SECONDS = 60
+RETENTION_UNITS = {"d": 1440, "h": 60, "m": 1}
+MAX_RETENTION_MINUTES = 3650 * RETENTION_UNITS["d"]
 MAX_LINE = 65536
 MAX_U32 = 0xffffffff
 DEFAULT_GADGET = "ghcr.io/inspektor-gadget/gadget/trace_selinux:latest"
 STOP = False
 IDENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,255}\Z")
+PERIOD = re.compile(r"([1-9][0-9]{0,6})([dhm])\Z")
 
 
 class Grant(NamedTuple):
@@ -40,17 +44,27 @@ class Grant(NamedTuple):
     permission: str
 
 
+def parse_period(v):
+    """Normalise a positive duration string to whole minutes."""
+    match = PERIOD.match(v) if isinstance(v, str) else None
+    if match is None:
+        raise ValueError("retention_period must be a positive integer followed by d, h or m (minutes), e.g. 30d")
+    minutes = int(match[1]) * RETENTION_UNITS[match[2]]
+    if minutes > MAX_RETENTION_MINUTES:
+        raise ValueError("retention_period must not exceed 3650d")
+    return minutes
+
+
 @dataclass(frozen=True)
 class RetentionPolicy:
-    retention_days: int
+    retention_period: str
     source_types: tuple[str, ...]
     max_grants: int = 250000
     checkpoint_seconds: int = 30
     gadget: str = DEFAULT_GADGET
 
     def __post_init__(self):
-        if type(self.retention_days) is not int or not 1 <= self.retention_days <= 3650:
-            raise ValueError("retention_days must be 1..3650")
+        parse_period(self.retention_period)
         if not self.source_types or len(self.source_types) > 32 or len(set(self.source_types)) != len(self.source_types):
             raise ValueError("select 1..32 distinct concrete source types")
         for value in self.source_types:
@@ -210,7 +224,10 @@ def host_guard():
     after = policyload()
     if before != after:
         raise RuntimeError("policy changed during status read")
-    return {"boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+    machine_id = Path("/etc/machine-id").read_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", machine_id) or machine_id == "0" * 32:
+        raise RuntimeError("stable host identity unavailable")
+    return {"host": digest(machine_id), "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             "policyload": after, "booleans": b}
 
 
@@ -243,6 +260,8 @@ class Store:
         import duckdb
         self.db = duckdb.connect(str(path))
         self.db.execute("CREATE TABLE IF NOT EXISTS cycle_state(version INTEGER, generation VARCHAR, retention INTEGER, remaining INTEGER, cycle BIGINT, gaps BIGINT, review_cycle BIGINT, review_gaps BIGINT)")
+        self.db.execute("ALTER TABLE cycle_state ADD COLUMN IF NOT EXISTS boot_digest VARCHAR")
+        self.db.execute("ALTER TABLE cycle_state ADD COLUMN IF NOT EXISTS policyload BIGINT")
         self.db.execute("CREATE TABLE IF NOT EXISTS inventory(id INTEGER PRIMARY KEY, source_type VARCHAR NOT NULL, target_type VARCHAR NOT NULL, object_class VARCHAR NOT NULL, permission VARCHAR NOT NULL, observed BOOLEAN NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS last_review(id INTEGER PRIMARY KEY)")
 
@@ -255,27 +274,35 @@ class Store:
             raise ValueError("invalid cycle_state")
         if not rows:
             return None
-        keys = ("version","generation","retention","remaining","cycle","gaps","review_cycle","review_gaps")
+        keys = ("version","generation","retention","remaining","cycle","gaps","review_cycle","review_gaps","boot_digest","policyload")
         s = dict(zip(keys, rows[0]))
-        if s["version"] != 1 or not 1 <= s["remaining"] <= s["retention"] or s["cycle"] < 1:
+        if s["version"] not in (1, STATE_VERSION) or not 1 <= s["remaining"] <= s["retention"] or s["cycle"] < 1:
             raise ValueError("unsupported or corrupt state")
+        s["unit"] = "minutes" if s["version"] == STATE_VERSION else "legacy"
         return s
 
-    def initialise(self, generation, grants, retention):
+    def initialise(self, generation, grants, retention, session=(None, None)):
+        if type(retention) is not int or not 1 <= retention <= MAX_RETENTION_MINUTES:
+            raise ValueError("retention must be whole minutes within the supported range")
+        boot, policyload_counter = session
         old = self.state()
-        if old and old["generation"] == generation and old["retention"] == retention:
+        # Same-boot policy reloads invalidate the cycle even if content returned to its prior state.
+        # Across boots, content identity and exact inventory equality are required; downtime is a gap.
+        same_boot_reload = old and old["boot_digest"] == boot and old["policyload"] != policyload_counter
+        if (old and old["version"] == STATE_VERSION and old["generation"] == generation
+                and old["retention"] == retention and not same_boot_reload):
             # Do not silently resume an inconsistent inventory.
             rows = self.db.execute("SELECT source_type,target_type,object_class,permission FROM inventory").fetchall()
             if {Grant(*r) for r in rows} != grants or len(rows) != len(grants):
                 raise ValueError("persisted inventory does not match generation")
-            self.db.execute("UPDATE cycle_state SET gaps=gaps+1")
+            self.db.execute("UPDATE cycle_state SET gaps=gaps+1, boot_digest=?, policyload=?", [boot, policyload_counter])
             return False
         self.db.execute("BEGIN")
         try:
             self.db.execute("DELETE FROM last_review")
             self.db.execute("DELETE FROM inventory")
             self.db.execute("DELETE FROM cycle_state")
-            self.db.execute("INSERT INTO cycle_state VALUES (1,?,?,?,1,0,NULL,NULL)", [generation, retention, retention])
+            self.db.execute("INSERT INTO cycle_state VALUES (?,?,?,?,1,0,NULL,NULL,?,?)", [STATE_VERSION, generation, retention, retention, boot, policyload_counter])
             ordered = sorted(grants)
             for i in range(0, len(ordered), 4096):
                 chunk = ordered[i:i+4096]
@@ -290,7 +317,9 @@ class Store:
     def pending(self):
         return {Grant(*r[1:]):r[0] for r in self.db.execute("SELECT id,source_type,target_type,object_class,permission FROM inventory WHERE NOT observed").fetchall()}
 
-    def commit(self, ids, *, day=False, gap=False):
+    def commit(self, ids, *, minutes=0, gap=False):
+        if type(minutes) is not int or minutes < 0:
+            raise ValueError("elapsed minutes must be a non-negative integer")
         self.db.execute("BEGIN")
         try:
             for i in range(0, len(ids), 4096):
@@ -298,16 +327,16 @@ class Store:
             if gap:
                 self.db.execute("UPDATE cycle_state SET gaps=gaps+1")
             completed = False
-            if day and not gap:
+            if minutes and not gap:
                 s = self.state()
-                if s["remaining"] == 1:
+                if minutes >= s["remaining"]:
                     self.db.execute("DELETE FROM last_review")
                     self.db.execute("INSERT INTO last_review SELECT id FROM inventory WHERE NOT observed")
                     self.db.execute("UPDATE cycle_state SET review_cycle=cycle, review_gaps=gaps, cycle=cycle+1, remaining=retention, gaps=0")
                     self.db.execute("UPDATE inventory SET observed=false")
                     completed = True
                 else:
-                    self.db.execute("UPDATE cycle_state SET remaining=remaining-1")
+                    self.db.execute("UPDATE cycle_state SET remaining=remaining-?", [minutes])
             self.db.execute("COMMIT")
             return completed
         except BaseException:
@@ -345,22 +374,24 @@ class Tracker:
                 self.dirty.append(target)
                 self.health["first_observations"] += 1
 
-    def flush(self, *, day=False, gap=False):
-        completed = self.store.commit(self.dirty, day=day, gap=gap)
+    def flush(self, *, minutes=0, gap=False):
+        completed = self.store.commit(self.dirty, minutes=minutes, gap=gap)
         self.dirty.clear()
         if completed:
             self.pending = self.store.pending()
         return completed
 
 
-class DayClock:
-    """24 uninterrupted hours of observer operation; no wall-clock decrements."""
-    def __init__(self, now, seconds=DAY):
-        self.seconds = seconds
+class MinuteClock:
+    """Count complete monotonic minutes, retaining the fractional remainder between checkpoints."""
+    def __init__(self, now):
         self.start = now
 
-    def ready(self, now):
-        return now - self.start >= self.seconds
+    def elapsed(self, now):
+        return int((now - self.start) // MINUTE_SECONDS)
+
+    def advance(self, minutes):
+        self.start += minutes * MINUTE_SECONDS
 
     def reset(self, now):
         self.start = now
@@ -431,19 +462,21 @@ def live(cfg, directory):
     grants = inventory(cfg, initial["booleans"])
     if host_guard() != initial or policy_digest() != policy_hash:
         raise RuntimeError("policy changed while inventory was built")
-    generation = digest([VERSION, initial, policy_hash, image, sorted(cfg.source_types)])
+    retention = parse_period(cfg.retention_period)
+    generation = digest([VERSION, STATE_VERSION, initial["host"], initial["booleans"], policy_hash, image, sorted(cfg.source_types), retention])
+    session = (digest(initial["boot"]), initial["policyload"])
     store = Store(directory/"escheator.duckdb")
     child = None
     sel = selectors.DefaultSelector()
     try:
-        store.initialise(generation, grants, cfg.retention_days)
+        store.initialise(generation, grants, retention, session)
         tracker = Tracker(store)
         import duckdb
         import setools
         metadata = {"kernel":platform.release(),"architecture":platform.machine(),
                     "python":platform.python_version(),"duckdb":duckdb.__version__,
                     "setools":getattr(setools,"__version__","unknown"),
-                    "source_types":list(cfg.source_types),"policy_sha256":policy_hash,
+                    "source_types":list(cfg.source_types),"retention_period":cfg.retention_period,"retention_minutes":retention,"policy_sha256":policy_hash,
                     "policyload":initial["policyload"],"boolean_count":len(initial["booleans"]),
                     "boolean_sha256":digest(initial["booleans"]),"gadget_ref":cfg.gadget,
                     "collector_identity_sha256":image,"inventory_semantics":"enabled ordinary TE allow tuples; not full-context effective access"}
@@ -457,8 +490,8 @@ def live(cfg, directory):
         assert child.stdout is not None
         sel.register(child.stdout, selectors.EVENT_READ)
         framer = Framer()
-        # Monotonic time excludes system suspend on Linux. Discard partial day on restart.
-        clock = DayClock(time.monotonic())
+        # Monotonic time excludes system suspend on Linux. Discard partial minute on restart.
+        clock = MinuteClock(time.monotonic())
         last_checkpoint = time.monotonic()
         last_invalid = 0
         publish(store, tracker, directory, "live_audited_only", metadata)
@@ -473,25 +506,30 @@ def live(cfg, directory):
             if child.poll() is not None:
                 raise RuntimeError("Gadget stopped; monitoring interrupted")
             now = time.monotonic()
-            if now-last_checkpoint >= cfg.checkpoint_seconds or clock.ready(now):
+            minutes = clock.elapsed(now)
+            if now-last_checkpoint >= cfg.checkpoint_seconds or minutes:
                 if host_guard() != initial:
                     # Do not commit any unverified-generation evidence from this batch.
                     raise RuntimeError("policy/enforcement changed; restart observation")
                 bad = framer.invalid + tracker.health["invalid_events"]
                 gap = bad != last_invalid
-                day = clock.ready(now) and not gap
-                completed = tracker.flush(day=day, gap=gap)
-                if gap or day:
+                completed = tracker.flush(minutes=minutes, gap=gap)
+                # Never distribute a late batch over multiple cycles. Its events belong to the
+                # ending cycle; discard excess elapsed time at renewal or on a gap.
+                if gap or completed:
                     clock.reset(now)
+                else:
+                    clock.advance(minutes)
                 last_invalid = bad
                 last_checkpoint = now
                 if completed:
                     print(json.dumps({"event":"retention_cycle_complete","status":"not_observed","coverage_qualified":False}),flush=True)
                 publish(store, tracker, directory, "live_audited_only", metadata)
-        if child.poll() is None and host_guard() == initial:
-            # Shutdown is a gap; discard unfinished partial day, retain verified positives.
-            tracker.flush(gap=True)
-            publish(store, tracker, directory, "live_stopped", metadata)
+        if child.poll() is not None or host_guard() != initial:
+            raise RuntimeError("policy/enforcement changed or Gadget stopped during shutdown")
+        # Shutdown is a gap; discard unfinished partial minute, retain verified positives.
+        tracker.flush(gap=True)
+        publish(store, tracker, directory, "live_stopped", metadata)
     except Exception:
         # The uncommitted batch is deliberately discarded. Report only durable state.
         if store.state() is not None:
@@ -534,8 +572,8 @@ def demo(directory):
                  "scontext":"system_u:system_r:demo_t:s0","tcontext":"system_u:object_r:demo_data_t:s0","tclass":"file"}
         tracker.activity(event)
         tracker.activity(event)
-        tracker.flush(day=True)
-        tracker.flush(day=True)
+        tracker.flush(minutes=1)
+        tracker.flush(minutes=1)
         publish(store,tracker,directory,"synthetic_demo")
     finally:
         store.close()
@@ -565,11 +603,15 @@ def load_config(path):
         import tomli as tomllib
     with path.open("rb") as f:
         cfg = tomllib.load(f)
-    if set(cfg) - {"retention_days","source_types","max_grants","checkpoint_seconds","gadget"}:
-        raise ValueError("unknown configuration fields (no enforcement options)")
+    unknown = set(cfg) - {"retention_period","source_types","max_grants","checkpoint_seconds","gadget"}
+    if unknown:
+        message = "unknown configuration fields: " + ", ".join(sorted(unknown))
+        if "retention_days" in unknown:
+            message += "; replace retention_days = 90 with retention_period = \"90d\" (adjust the number as needed)"
+        raise ValueError(message)
     if not isinstance(cfg.get("source_types"),list):
         raise ValueError("source_types must be a list")
-    return RetentionPolicy(cfg["retention_days"],tuple(cfg["source_types"]),
+    return RetentionPolicy(cfg.get("retention_period"),tuple(cfg["source_types"]),
                            cfg.get("max_grants",250000),cfg.get("checkpoint_seconds",30),
                            cfg.get("gadget",DEFAULT_GADGET))
 
