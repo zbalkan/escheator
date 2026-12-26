@@ -136,13 +136,18 @@ def positive_grants(event):
 def expand_inventory(rules, scope, booleans, limit):
     """Enumerate ordinary enabled type-level allow tuples; not effective access proof."""
     result = set()
+    # Within one compiled policy, a source type or attribute has a stable name and
+    # membership. Cache only its intersection with the configured concrete scope.
+    source_membership = {}
     for rule in rules:
         if str(rule.ruletype) != "allow" or rule.extended:
             continue
-        if not rule.enabled(**booleans):
-            continue
-        sources = {name(str(x)) for x in rule.source.expand()} & scope
-        if not sources:
+        source = rule.source
+        symbol = str(source)
+        if symbol not in source_membership:
+            source_membership[symbol] = {name(str(x)) for x in source.expand()} & scope
+        sources = source_membership[symbol]
+        if not sources or not rule.enabled(**booleans):
             continue
         klass = name(str(rule.tclass))
         ps = tuple(name(str(x)) for x in rule.perms)
@@ -458,24 +463,36 @@ def signal_stop(*_):
     STOP = True
 
 
+def startup_step(stage, operation, *args):
+    """Report bounded startup progress without logging policy contents or raw events."""
+    started = time.monotonic()
+    print(json.dumps({"event": "startup_stage", "stage": stage, "status": "started"}), flush=True)
+    value = operation(*args)
+    print(json.dumps({"event": "startup_stage", "stage": stage, "status": "completed",
+                      "elapsed_seconds": round(time.monotonic() - started, 3)}), flush=True)
+    return value
+
+
 def live(cfg, directory):
     if os.geteuid() != 0:
         raise RuntimeError("live mode requires an approved privileged collector environment")
-    initial = host_guard()
-    image = collector_identity(cfg)
-    policy_hash = policy_digest()
-    grants = inventory(cfg, initial["booleans"])
-    if host_guard() != initial or policy_digest() != policy_hash:
+    initial = startup_step("host_guard", host_guard)
+    image = startup_step("collector_identity", collector_identity, cfg)
+    policy_hash = startup_step("policy_digest", policy_digest)
+    grants = startup_step("inventory", inventory, cfg, initial["booleans"])
+    if startup_step("verify_host_guard", host_guard) != initial or startup_step("verify_policy_digest", policy_digest) != policy_hash:
         raise RuntimeError("policy changed while inventory was built")
     retention = parse_period(cfg.retention_period)
     generation = digest([VERSION, STATE_VERSION, initial["host"], initial["booleans"], policy_hash, image, sorted(cfg.source_types), retention])
     session = (digest(initial["boot"]), initial["policyload"])
-    store = Store(directory/"escheator.duckdb")
+    if STOP:
+        return
+    store = startup_step("open_store", Store, directory/"escheator.duckdb")
     child = None
     sel = selectors.DefaultSelector()
     try:
-        store.initialise(generation, grants, retention, session)
-        tracker = Tracker(store)
+        startup_step("initialise_store", store.initialise, generation, grants, retention, session)
+        tracker = startup_step("initialise_tracker", Tracker, store)
         import duckdb
         import setools
         metadata = {"kernel":platform.release(),"architecture":platform.machine(),

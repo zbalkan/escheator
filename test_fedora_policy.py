@@ -6,6 +6,7 @@ conditional evaluation and type expansion run normally. No policy is loaded.
 import os
 from pathlib import Path
 import subprocess
+import time
 import unittest
 from unittest.mock import patch
 
@@ -27,20 +28,28 @@ class PackagedPolicyTests(unittest.TestCase):
         cls.booleans = {str(b): bool(b.state) for b in cls.policy.bools()}
         cls.cfg = RetentionPolicy("90d", ("sshd_t",), max_grants=250000)
 
+    def reference_inventory(self, sources):
+        # Separate source-filtered SETools queries, without the implementation's cache.
+        expected = set()
+        for source in sources:
+            query = self.setools.TERuleQuery(self.policy, ruletype=["allow"],
+                                           source=source, source_indirect=True)
+            for rule in query.results():
+                if rule.extended or not rule.enabled(**self.booleans):
+                    continue
+                if source not in {str(s) for s in rule.source.expand()}:
+                    continue
+                for target in rule.target.expand():
+                    for perm in rule.perms:
+                        expected.add(Grant(source, str(target), str(rule.tclass), str(perm)))
+        return expected
+
     def test_real_inventory_matches_source_filtered_query(self):
+        started = time.perf_counter()
         with patch.object(self.setools, "SELinuxPolicy", return_value=self.policy):
             actual = inventory(self.cfg, self.booleans)
-        expected = set()
-        query = self.setools.TERuleQuery(self.policy, ruletype=["allow"],
-                                       source="sshd_t", source_indirect=True)
-        for rule in query.results():
-            if rule.extended or not rule.enabled(**self.booleans):
-                continue
-            if "sshd_t" not in {str(s) for s in rule.source.expand()}:
-                continue
-            for target in rule.target.expand():
-                for perm in rule.perms:
-                    expected.add(Grant("sshd_t", str(target), str(rule.tclass), str(perm)))
+        print("scoped inventory elapsed seconds:", round(time.perf_counter() - started, 3))
+        expected = self.reference_inventory(self.cfg.source_types)
         self.assertTrue(actual, "the scoped inventory must not be empty")
         self.assertEqual(actual, expected)
         self.assertLessEqual(len(actual), self.cfg.max_grants)
@@ -55,6 +64,13 @@ class PackagedPolicyTests(unittest.TestCase):
                                 capture_output=True, text=True, check=True, timeout=60)
         self.assertIn("allow ", result.stdout)
         print("packaged policy scoped grant count:", len(actual))
+
+    def test_multiple_source_types_match_independent_queries(self):
+        cfg = RetentionPolicy("90d", ("sshd_t", "auditd_t"), max_grants=250000)
+        with patch.object(self.setools, "SELinuxPolicy", return_value=self.policy):
+            actual = inventory(cfg, self.booleans)
+        self.assertEqual(actual, self.reference_inventory(cfg.source_types))
+        self.assertEqual({g.source_type for g in actual}, set(cfg.source_types))
 
     def test_unknown_scope_rejected(self):
         with patch.object(self.setools, "SELinuxPolicy", return_value=self.policy):

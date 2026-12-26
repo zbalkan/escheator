@@ -124,6 +124,40 @@ class UnitTests(unittest.TestCase):
         with self.assertRaises(ValueError): expand_inventory([r],{"source_t"},{"active":True},3)
         with self.assertRaises(ValueError): expand_inventory([r],{"source_t"},{"active":False},4)
 
+    def test_inventory_expands_each_source_symbol_once_and_skips_unscoped_conditions(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from escheator import Grant
+
+        class Source:
+            def __init__(self, symbol, members):
+                self.symbol = symbol
+                self.expand = Mock(return_value=tuple(members))
+            def __str__(self):
+                return self.symbol
+
+        source = Source("group_attr", ("source_t", "other_t"))
+        same = Source("group_attr", ("source_t", "other_t"))
+        unscoped = Source("excluded_attr", ("excluded_t",))
+        def rule(src, enabled, perms):
+            return SimpleNamespace(ruletype="allow", extended=False, source=src,
+                                   target=SimpleNamespace(expand=lambda: ("target_t",)),
+                                   tclass="file", perms=perms, enabled=Mock(return_value=enabled))
+        first = rule(source, True, ("read",))
+        second = rule(same, True, ("write",))
+        irrelevant = rule(unscoped, True, ("read",))
+        disabled = rule(same, False, ("execute",))
+        expected = {Grant(src, "target_t", "file", perm)
+                    for src in ("source_t", "other_t") for perm in ("read", "write")}
+        actual = expand_inventory([first, second, irrelevant, irrelevant, disabled],
+                                  {"source_t", "other_t"}, {}, 4)
+        self.assertEqual(actual, expected)
+        source.expand.assert_called_once()
+        same.expand.assert_not_called()
+        unscoped.expand.assert_called_once()
+        irrelevant.enabled.assert_not_called()
+        disabled.enabled.assert_called_once()
+
     def test_atomic_snapshot(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/"summary.json"
