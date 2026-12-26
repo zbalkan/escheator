@@ -95,6 +95,22 @@ This process runs until interrupted. It prints a JSON health summary after each 
 
 If the prerequisites fail, the service exits nonzero and the state directory's summary records a preflight/interruption status. Do not bypass the host controls to make the experiment pass. Use the existing P0 kit for more detailed compatibility diagnostics. A missing readiness signal, silence or zero events is not a successful coverage qualification.
 
+### Automated live qualification (before a production pilot)
+
+On an approved enforcing RHEL or Fedora lab VM, complete the P0 prerequisite checks, stage the trusted local collector and select one approved concrete subject type in `escheator.toml`. Use the same reviewed Python environment and local Gadget as the foreground experiment. The qualification runner uses temporary, private state and does not change the supplied configuration or any real service database. Run it from the trusted, administrator-owned checkout:
+
+```sh
+sudo .venv/bin/python qualify_live.py --config escheator.toml --output-dir .
+```
+
+The controller runs three consecutive phases against the normal approved workload: a full `1m` cycle; the first minute of a separate `2m` cycle followed by a graceful stop; and a restart of the same observer and database to complete the remaining minute. It checks inventory arithmetic, cycle renewal, retained observations, unchanged policy/session identity and the recorded interruption gap. It neither generates traffic nor changes policy, enforcement, audit settings or collector verification. Use normal authorised activity of the chosen domain during the run. The default cooperative deadline is 180 seconds per phase (adjustable from 90 to 900 seconds); a hung kernel or native call can prevent timely shutdown. The runner requests orderly stop and does not override existing security controls. Ctrl+C requests cancellation and exports available evidence when the observer returns.
+
+The runner creates a single private, UTC-dated `Escheator-Live-Qualification-*.zip` with `qualification.json` and a SHA-256 reference, including initial/target/final reports, source/config hashes, phase timing and cumulative CPU-time deltas for the observer and waited children. Timing is sampled at report publication and CPU time is diagnostic, not a workload-overhead benchmark. It does not retain raw AVC records or the policy database. Review the bounded grant samples and metadata before uploading. The temporary experiment state is discarded after the archive is produced.
+
+Exit zero requires both successful accounting checks and at least one positively observed grant in a completed cycle. Exit nonzero still exports evidence for preflight failure, deadline, accounting failure or no positive observations. Even a successful run remains **audited-only**, not evidence of comprehensive coverage or confirmed dormancy. A systemd-service pilot, a real reboot experiment, and a separate controlled performance comparison remain independent gates.
+
+The qualification controller's fixture tests (`python3 -m unittest -v test_qualify_live`) run without SELinux or root and are included in Fedora-family CI; those tests do not represent live qualification.
+
 ### systemd deployment (after the foreground experiment is qualified)
 
 An example unit is included. Stage the reviewed code and dependencies in an administrator-owned, non-writable executable directory such as /opt/escheator, create its virtual environment there using the same interpreter, install the reviewed configuration at /etc/escheator/escheator.toml, and place the unit at /etc/systemd/system/escheator.service. The installed files, interpreter and unit must be root-owned and not writable by the service's untrusted users. The unit defaults to root for the lab and applies basic systemd restrictions; these restrictions may be incompatible with a particular Gadget local image store or runtime. Qualify the exact unit on your lab host; if it fails, report the failure rather than disabling SELinux or changing security settings. A production-ready least-privilege service policy is deferred.

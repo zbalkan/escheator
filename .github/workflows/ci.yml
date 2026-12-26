@@ -53,14 +53,14 @@ jobs:
           rpm -q python3-setools setools-console selinux-policy-targeted systemd
       - name: Syntax and existing PoC tests
         run: |
-          .venv/bin/python -m compileall -q escheator.py test_escheator.py test_functional.py test_fedora_policy.py
+          .venv/bin/python -m compileall -q escheator.py test_escheator.py test_functional.py test_fedora_policy.py qualify_live.py test_qualify_live.py
           .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator
       - name: Real one-minute retention cycle (synthetic collector)
         env:
           ESCHEATOR_REAL_MINUTE: "1"
         run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.PersistenceTests.test_real_minute_simulated_collector
       - name: Expanded unit and CLI functionality tests
-        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_functional
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_functional test_qualify_live
       - name: Real distribution policy (offline)
         run: |
           export ESCHEATOR_TEST_POLICY
