@@ -180,3 +180,9 @@ Outside CI, the packaged-policy tests run only if `ESCHEATOR_TEST_POLICY` is set
 to the path of a compatible binary targeted policy. The workflow explicitly
 requires that file and fails if it is missing; the dependency imports also
 fail if DuckDB or SETools is unavailable.
+
+## Disposable VM CI (live qualification)
+
+The separate `Live SELinux VM qualification` workflow on `test/live-vm-ci` boots a pinned Fedora 44 cloud image in QEMU using KVM when accessible, otherwise software emulation. The standard Fedora-family matrix remains unprivileged and exercises synthetic collectors. The VM job requires actual enforcing SELinux, the audited AVC tracepoint, BTF, readable permission symbols and successful verification of the released IG binary and local gadget image. It does not instrument the GitHub runner kernel or mount its checkout in the guest. The only guest SSH forwarding is bound to the runner loopback interface and uses an ephemeral key.
+
+The guest uses a narrowly scoped audit-only fixture for an already-allowed SSH public-key read. The fixture is installed before observation, with no new `allow` rule, and discarded with the guest. Routine authorised SSH sessions supply positive activity. No enforcement mode or kernel security setting is relaxed. The runner must actually finish the three qualification phases with positive observations to pass; a preflight failure, silence or incomplete cycle is reported as failure, not simulation success. The Actions artifact preserves the qualification ZIP and setup diagnostics even when the experiment fails. A successful test demonstrates live integration on this pinned guest configuration, not comprehensive coverage on arbitrary production hosts.
