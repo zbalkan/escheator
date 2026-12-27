@@ -2,7 +2,7 @@ name: Live SELinux VM qualification
 
 on:
   push:
-    branches: [test/live-vm-ci, feat/escheatorctl]
+    branches: [test/live-vm-ci, feat/escheatorctl, test/telemetry-coverage]
   workflow_dispatch:
 
 permissions:
@@ -29,7 +29,7 @@ jobs:
             bash -n "$script"
           done
       - name: Test controller and evidence reviewer
-        run: python3 -W error::ResourceWarning -m unittest -v test_qualify_live test_ci_report
+        run: python3 -W error::ResourceWarning -m unittest -v test_qualify_live test_ci_report test_telemetry_experiment
 
   database:
     name: Native DuckDB preflight
@@ -51,7 +51,7 @@ jobs:
     name: Fedora 44 enforcing guest
     needs: [scripts, database]
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         id: checkout
@@ -88,6 +88,9 @@ jobs:
       - name: Count independent audit evidence after fixture activity
         if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
         run: bash ci/vm-guest-step.sh audit-summary
+      - name: Compare controlled audited and ordinary activity
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        run: bash ci/vm-guest-step.sh telemetry
       - name: Collect qualification archive and final enforcement status
         if: ${{ always() && steps.checkout.outcome == 'success' }}
         run: bash ci/vm-evidence.sh
@@ -120,3 +123,6 @@ jobs:
           path: live-vm-evidence
       - name: Verify archive and explain phase and restart results
         run: python3 -m ci.report_qualification live-vm-evidence
+      - name: Independently verify telemetry experiment results
+        if: always()
+        run: python3 -m ci.telemetry_experiment --review live-vm-evidence/11b-telemetry-experiment.log

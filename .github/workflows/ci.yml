@@ -54,7 +54,7 @@ jobs:
       - name: Syntax and pure unit contracts
         run: |
           .venv/bin/python -m compileall -q escheator.py test_escheator.py test_functional.py test_fedora_policy.py qualify_live.py test_qualify_live.py test_specification.py test_ci_report.py ci/report_qualification.py
-          .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.UnitTests test_functional.ExtendedUnitTests test_qualify_live test_ci_report
+          .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.UnitTests test_functional.ExtendedUnitTests test_qualify_live test_ci_report test_telemetry_experiment
       - name: Control protocol, Unix socket, CLI and committed accounting
         run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_control
       - name: In-memory DuckDB specification and accounting contracts
