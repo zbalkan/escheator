@@ -494,6 +494,7 @@ def publish(store, tracker, directory, mode, metadata=None):
               "published_utc":dt.datetime.now(dt.timezone.utc).isoformat()})
     atomic_summary(directory/"summary.json", s)
     print(json.dumps({k:v for k,v in s.items() if k != "last_review_sample"},sort_keys=True), flush=True)
+    return s
 
 
 def signal_stop(*_):
@@ -511,7 +512,7 @@ def startup_step(stage, operation, *args):
     return value
 
 
-def live(cfg, directory):
+def live(cfg, directory, control_socket=None):
     if os.geteuid() != 0:
         raise RuntimeError("live mode requires an approved privileged collector environment")
     initial = startup_step("host_guard", host_guard)
@@ -528,6 +529,7 @@ def live(cfg, directory):
         return
     store = startup_step("open_store", Store, directory/"escheator.duckdb")
     child = None
+    control = None
     sel = selectors.DefaultSelector()
     try:
         startup_step("initialise_store", store.initialise, generation, grants, retention, session)
@@ -554,9 +556,12 @@ def live(cfg, directory):
         clock = MinuteClock(time.monotonic())
         last_checkpoint = time.monotonic()
         last_invalid = 0
-        publish(store, tracker, directory, "live_audited_only", metadata)
+        published = publish(store, tracker, directory, "live_audited_only", metadata)
+        if control_socket is not None:
+            from control import ControlServer, handle_request
+            control = ControlServer(control_socket, lambda raw: handle_request(raw, store, cfg, published)).__enter__()
         while not STOP:
-            ready = sel.select(timeout=1)
+            ready = sel.select(timeout=.1 if control else 1)
             if ready:
                 chunk = os.read(child.stdout.fileno(), MAX_LINE)
                 if not chunk:
@@ -586,7 +591,9 @@ def live(cfg, directory):
                 last_checkpoint = now
                 if completed:
                     print(json.dumps({"event":"retention_cycle_complete","status":"not_observed","coverage_qualified":False}),flush=True)
-                publish(store, tracker, directory, "live_audited_only", metadata)
+                published = publish(store, tracker, directory, "live_audited_only", metadata)
+            if control is not None:
+                control.poll()
         if child.poll() is not None or host_guard() != initial:
             raise RuntimeError("policy/enforcement changed or Gadget stopped during shutdown")
         # Shutdown is a gap; discard unfinished partial minute, retain verified positives.
@@ -601,6 +608,8 @@ def live(cfg, directory):
             atomic_summary(directory/"summary.json", summary)
         raise
     finally:
+        if control is not None:
+            control.close()
         sel.close()
         if child is not None:
             if child.poll() is None:
@@ -682,11 +691,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("escheator.toml"))
     parser.add_argument("--state-dir",type=Path, required=True)
+    parser.add_argument("--control-socket", type=Path, help="optional private live control endpoint")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--live",action="store_true")
     mode.add_argument("--demo",action="store_true")
     mode.add_argument("--evidence",type=Path,metavar="OUTPUT_DIR")
     args = parser.parse_args()
+    if args.control_socket is not None and not args.live:
+        parser.error("--control-socket requires --live")
     os.umask(0o077)
     signal.signal(signal.SIGTERM,signal_stop)
     signal.signal(signal.SIGINT,signal_stop)
@@ -710,7 +722,7 @@ def main():
                         # Publish a preflight status, not a stale report from a previous run.
                         atomic_summary(args.state_dir/"summary.json", {"version":VERSION,
                             "mode":"live_preflight", "coverage_qualified":False, "automatic_remediation":False})
-                        live(load_config(args.config),args.state_dir)
+                        live(load_config(args.config),args.state_dir,args.control_socket)
                     except Exception as exc:
                         current = json.loads((args.state_dir/"summary.json").read_text())
                         current.update({"mode":"live_interrupted", "error_type":type(exc).__name__, "error_detail":str(exc)[:300],

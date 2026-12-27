@@ -66,7 +66,9 @@ def review(report):
         lines.append(f"RESULT {key}: {result[key]}")
     if report.get('cancelled'):
         lines.append('RESULT cancelled: True')
-    ok = result['accounting_pass'] and result['positive_activity_observed'] and not report.get('cancelled')
+    if report.get('control_required'):
+        lines.append(f'RESULT control_pass: {qualification.control_pass(report)}')
+    ok = result['accounting_pass'] and result['positive_activity_observed'] and qualification.control_pass(report) and not report.get('cancelled')
     return ok, lines, result
 
 

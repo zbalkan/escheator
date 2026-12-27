@@ -40,6 +40,16 @@ def fixtures(positive=True):
 
 
 class QualificationTests(unittest.TestCase):
+    def test_CTL10_required_control_probe_is_independent_gate(self):
+        report = {'phases': fixtures(), 'control_required': True}
+        self.assertFalse(q.control_pass(report))
+        for phase in report['phases']:
+            phase['control_ok'] = True
+        self.assertTrue(q.control_pass(report))
+        report['phases'][1]['control_ok'] = False
+        self.assertFalse(q.control_pass(report))
+        self.assertTrue(q.control_pass({'phases': fixtures()}))
+
     def test_complete_and_no_coverage_claim(self):
         result = q.evaluate(fixtures())
         self.assertTrue(result['accounting_pass'])

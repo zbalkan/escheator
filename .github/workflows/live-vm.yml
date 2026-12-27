@@ -2,7 +2,7 @@ name: Live SELinux VM qualification
 
 on:
   push:
-    branches: [test/live-vm-ci]
+    branches: [test/live-vm-ci, feat/escheatorctl]
   workflow_dispatch:
 
 permissions:

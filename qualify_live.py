@@ -10,6 +10,8 @@ import os
 import platform
 import resource
 import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -78,10 +80,11 @@ def cpu_seconds():
     return own.ru_utime + own.ru_stime, child.ru_utime + child.ru_stime
 
 
-def run_phase(cfg, directory, phase, timeout, cancelled):
+def run_phase(cfg, directory, phase, timeout, cancelled, control_check=False):
     """Run actual observer in a private state directory; cooperative deadline and shutdown."""
     directory.mkdir(mode=0o700, exist_ok=True)
     path = directory / 'summary.json'
+    endpoint = directory / 'control.sock'
     path.unlink(missing_ok=True)  # Only this experiment's prior snapshot, not its database.
     escheator.STOP = False
     done = threading.Event()
@@ -100,6 +103,8 @@ def run_phase(cfg, directory, phase, timeout, cancelled):
                     if result['initial'] is None:
                         result['initial'] = s
                         result['initial_seen_seconds'] = round(time.monotonic() - started, 3)
+                    if control_check and 'control_ok' not in result and endpoint.exists():
+                        result['control_ok'] = probe_control(endpoint, s)
                     if target(s, phase):
                         result['target'] = s
                         result['target_seen_seconds'] = round(time.monotonic() - started, 3)
@@ -121,7 +126,10 @@ def run_phase(cfg, directory, phase, timeout, cancelled):
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     try:
-        escheator.live(cfg, directory)
+        if control_check:
+            escheator.live(cfg, directory, endpoint)
+        else:
+            escheator.live(cfg, directory)
     except Exception as exc:
         result['error_type'] = type(exc).__name__
         result['error_detail'] = str(exc)[:300]
@@ -138,6 +146,31 @@ def run_phase(cfg, directory, phase, timeout, cancelled):
         result['observer_cpu_seconds'] = round(after[0] - before[0], 3)
         result['waited_children_cpu_seconds'] = round(after[1] - before[1], 3)
     return result
+
+
+def probe_control(endpoint, expected):
+    """Use the real CLI against the running daemon; retain only a boolean verdict."""
+    def call(command, *args):
+        run = subprocess.run([sys.executable, str(Path(__file__).with_name('escheatorctl.py')),
+                              '--socket', str(endpoint), command, '--json', *args],
+                             capture_output=True, text=True, timeout=20, check=True)
+        return json.loads(run.stdout)
+    try:
+        status = call('status')
+        page = call('inventory', '--limit', '1')
+        return (valid_summary(status) and status['inventory_count'] == expected['inventory_count']
+                and status['cycle']['generation'] == expected['cycle']['generation']
+                and page['generation'] == expected['cycle']['generation'] and len(page['items']) == 1
+                and set(page['items'][0]) == {'source_type','target_type','object_class','permission'})
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return False
+
+
+def control_pass(report):
+    if not report.get('control_required'):
+        return True
+    phases = report['phases']
+    return tuple(p['phase'] for p in phases) == PHASES and all(p.get('control_ok') is True for p in phases)
 
 
 def evaluate(phases):
@@ -208,6 +241,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path, help='reviewed Escheator configuration')
     parser.add_argument('--output-dir', required=True, type=Path, help='existing evidence destination')
+    parser.add_argument('--control-check', action='store_true', help='require real CLI queries during each phase')
     parser.add_argument('--timeout-seconds', type=int, default=180, help='cooperative deadline per phase (90..900)')
     args = parser.parse_args(argv)
     if not 90 <= args.timeout_seconds <= 900:
@@ -227,7 +261,7 @@ def main(argv=None):
               'kernel': platform.release(), 'python': platform.python_version(),
               'source_sha256': hashlib.sha256(Path(escheator.__file__).read_bytes()).hexdigest(),
               'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-              'phases': []}
+              'phases': [], 'control_required': args.control_check}
     try:
         cfg = escheator.load_config(args.config)
         report['config_sha256'] = hashlib.sha256(args.config.read_bytes()).hexdigest()
@@ -241,10 +275,10 @@ def main(argv=None):
                     break
                 print(json.dumps({'event': 'qualification_phase_start', 'phase': name,
                                   'retention_period': duration}), flush=True)
-                phase = run_phase(replace(cfg, retention_period=duration), directory, name, args.timeout_seconds, cancelled)
+                phase = run_phase(replace(cfg, retention_period=duration), directory, name, args.timeout_seconds, cancelled, args.control_check)
                 report['phases'].append(phase)
                 passed = evaluate([phase])['checks'][name]
-                print(json.dumps({'event': 'qualification_phase_end', 'phase': name, 'pass': passed,
+                print(json.dumps({'event': 'qualification_phase_end', 'phase': name, 'pass': passed, 'control_ok': phase.get('control_ok'),
                                   **{k: phase.get(k) for k in ('trigger', 'elapsed_seconds', 'error_type', 'error_detail')}}), flush=True)
                 if not passed:
                     break
@@ -259,7 +293,7 @@ def main(argv=None):
     report['finished_utc'] = dt.datetime.now(dt.timezone.utc).isoformat()
     evidence = write_evidence(report, args.output_dir)
     print(evidence.resolve(), flush=True)
-    return 0 if report['result']['accounting_pass'] and report['result']['positive_activity_observed'] and not report['cancelled'] else 1
+    return 0 if report['result']['accounting_pass'] and report['result']['positive_activity_observed'] and control_pass(report) and not report['cancelled'] else 1
 
 
 if __name__ == '__main__':

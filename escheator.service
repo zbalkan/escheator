@@ -5,7 +5,9 @@ ConditionPathExists=/sys/fs/selinux/enforce
 
 [Service]
 Type=simple
-ExecStart=/opt/escheator/.venv/bin/python /opt/escheator/escheator.py --live --config /etc/escheator/escheator.toml --state-dir /var/lib/escheator
+ExecStart=/opt/escheator/.venv/bin/python /opt/escheator/escheator.py --live --config /etc/escheator/escheator.toml --state-dir /var/lib/escheator --control-socket /run/escheator/control.sock
+RuntimeDirectory=escheator
+RuntimeDirectoryMode=0700
 StateDirectory=escheator
 StateDirectoryMode=0700
 UMask=0077
