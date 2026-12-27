@@ -33,7 +33,9 @@ jobs:
       HEADER_SHA256: ${{ matrix.sha256 }}
     steps:
       - name: Install offline inspection dependencies
-        run: dnf -y --setopt=install_weak_deps=False install git gcc glibc-devel kernel-headers libsepol-devel checkpolicy selinux-policy-targeted python3 curl
+        run: |
+          dnf -y --setopt=install_weak_deps=False install git gcc glibc-devel kernel-headers libsepol-devel checkpolicy selinux-policy-targeted python3
+          command -v curl || dnf -y install curl
       - name: Install CIL fixture compiler on Fedora
         if: matrix.name == 'Fedora 44'
         run: dnf -y --setopt=install_weak_deps=False install secilc
