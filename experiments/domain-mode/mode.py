@@ -13,7 +13,10 @@ def scope_modes(policy, scope, global_enforcing):
         if name not in wanted:
             continue
         flag = typ.ispermissive
-        if type(flag) is not bool or name in result:
+        # SETools Cython bindings may expose the permissive bit as int 0/1.
+        # Accept only those exact representations, not arbitrary truthy values.
+        if (type(flag) not in (bool, int) or flag not in (0, 1)
+                or name in result):
             raise ValueError("unknown or duplicate domain mode")
         result[name] = "enforcing" if global_enforcing and not flag else "permissive"
     if result.keys() != wanted:

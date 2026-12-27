@@ -37,6 +37,13 @@ class ModeContract(unittest.TestCase):
         self.assertEqual(scope_modes(self.policy, [STRICT, PERMISSIVE], True),
                          {STRICT: "enforcing", PERMISSIVE: "permissive"})
 
+    def test_setools_integer_flags(self):
+        for strict, permissive in ((0, 1), (False, 1), (0, True)):
+            with self.subTest(strict=strict, permissive=permissive):
+                p = types((STRICT, strict), (PERMISSIVE, permissive))
+                self.assertEqual(scope_modes(p, [STRICT, PERMISSIVE], True),
+                                 {STRICT: "enforcing", PERMISSIVE: "permissive"})
+
     def test_global_permissive_excludes_all(self):
         self.assertEqual(scope_modes(self.policy, [STRICT, PERMISSIVE], False),
                          {STRICT: "permissive", PERMISSIVE: "permissive"})
@@ -46,8 +53,11 @@ class ModeContract(unittest.TestCase):
                                    ([STRICT, STRICT], True)):
             with self.subTest(scope=scope, global_mode=global_mode), self.assertRaises(ValueError):
                 scope_modes(self.policy, scope, global_mode)
+        for flag in (None, -1, 2, "0", "1", 0.0, 1.0, [], object()):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                scope_modes(types((STRICT, flag)), [STRICT], True)
         with self.assertRaises(ValueError):
-            scope_modes(types((STRICT, None)), [STRICT], True)
+            scope_modes(types((STRICT, False), (STRICT, True)), [STRICT], True)
 
     def test_current_decoder_accepts_success_without_mode_information(self):
         self.assertEqual(positive_grants(event(PERMISSIVE)),
@@ -70,6 +80,10 @@ class ModeContract(unittest.TestCase):
         import setools
         self.assertTrue(Path(fixture).is_file())
         p = setools.SELinuxPolicy(fixture)
+        for typ in p.types():
+            if str(typ) in (STRICT, PERMISSIVE):
+                print(f"Compiled fixture: {typ} ispermissive={typ.ispermissive!r} "
+                      f"({type(typ.ispermissive).__name__})", flush=True)
         modes = scope_modes(p, [STRICT, PERMISSIVE], True)
         self.assertEqual(modes, {STRICT: "enforcing", PERMISSIVE: "permissive"})
         grants = expand_inventory(setools.TERuleQuery(p, ruletype=["allow"]).results(),
