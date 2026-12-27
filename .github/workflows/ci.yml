@@ -16,6 +16,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONPATH: ./src
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -53,22 +56,22 @@ jobs:
           rpm -q python3-setools setools-console selinux-policy-targeted systemd
       - name: Syntax and pure unit contracts
         run: |
-          .venv/bin/python -m compileall -q escheator.py test_escheator.py test_functional.py test_fedora_policy.py qualify_live.py test_qualify_live.py test_specification.py test_ci_report.py ci/report_qualification.py
-          .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.UnitTests test_functional.ExtendedUnitTests test_qualify_live test_ci_report test_telemetry_experiment
+          .venv/bin/python -m compileall -q src tests ci
+          .venv/bin/python -W error::ResourceWarning -m unittest -v tests.test_escheator.UnitTests tests.test_functional.ExtendedUnitTests tests.test_qualify_live tests.test_ci_report tests.test_telemetry_experiment
       - name: Independent collector fixture evidence contracts
-        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_collector_contract
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v tests.test_collector_contract
       - name: Control protocol, Unix socket, CLI and committed accounting
-        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_control
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v tests.test_control
       - name: In-memory DuckDB specification and accounting contracts
-        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.MemoryStoreTests test_specification
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v tests.test_escheator.MemoryStoreTests tests.test_specification
       - name: File-backed persistence and public CLI functionality
-        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.PersistenceTests test_functional.PublicCLITests
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v tests.test_escheator.PersistenceTests tests.test_functional.PublicCLITests
       - name: Simulated observer process and lifecycle
-        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.SimulatedObserverTests
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v tests.test_escheator.SimulatedObserverTests
       - name: Real one-minute retention cycle (synthetic collector)
         env:
           ESCHEATOR_REAL_MINUTE: "1"
-        run: .venv/bin/python -W error::ResourceWarning -m unittest -v test_escheator.SimulatedObserverTests.test_real_minute_simulated_collector
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v tests.test_escheator.SimulatedObserverTests.test_real_minute_simulated_collector
       - name: Real distribution policy (offline)
         run: |
           export ESCHEATOR_TEST_POLICY
@@ -76,7 +79,7 @@ jobs:
           test -n "$ESCHEATOR_TEST_POLICY"
           test -r "$ESCHEATOR_TEST_POLICY"
           echo "Testing installed policy: $ESCHEATOR_TEST_POLICY"
-          .venv/bin/python -W error::ResourceWarning -m unittest -v test_fedora_policy
+          .venv/bin/python -W error::ResourceWarning -m unittest -v tests.test_fedora_policy
       - name: Verify systemd unit syntax
         run: |
           tmp="$(mktemp -d)"

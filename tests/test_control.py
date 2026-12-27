@@ -80,7 +80,7 @@ class SocketTests(unittest.TestCase):
                     with socket.socket(socket.AF_UNIX) as slow:
                         slow.connect(str(path)); slow.sendall(b'{')
                         self.assertEqual(request(path, 'status'), SNAP)
-                        proc = subprocess.run([sys.executable, 'escheatorctl.py', '--socket', str(path), 'health', '--json'], capture_output=True, text=True, timeout=20)
+                        proc = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'src/escheatorctl.py'), '--socket', str(path), 'health', '--json'], capture_output=True, text=True, timeout=20)
                         self.assertEqual(proc.returncode, 0, proc.stderr)
                         self.assertEqual(json.loads(proc.stdout), SNAP['health_this_process'])
                     with socket.socket(socket.AF_UNIX) as peer:
@@ -93,7 +93,7 @@ class SocketTests(unittest.TestCase):
                 finally:
                     stop.set(); thread.join(3)
             self.assertFalse(path.exists())
-            proc = subprocess.run([sys.executable, 'escheatorctl.py', '--socket', str(path), 'status'], capture_output=True, text=True, timeout=20)
+            proc = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'src/escheatorctl.py'), '--socket', str(path), 'status'], capture_output=True, text=True, timeout=20)
             self.assertNotEqual(proc.returncode, 0)
 
     def test_CTL07_capacity_and_deadline_recover_without_blocking(self):
@@ -157,7 +157,7 @@ class AccountingControlTests(unittest.TestCase):
             self.assertEqual(page('inventory', source='source_t', target='target_t', **{'class':'file','permission':'read'})['items'], [G._asdict()])
             self.assertEqual(page('inventory', offset=3)['items'], [])
             tracker = Tracker(store)
-            from test_escheator import event
+            from tests.test_escheator import event
             tracker.activity(event())
             self.assertEqual(page('activity')['items'], [])  # no forced checkpoint
             tracker.flush()

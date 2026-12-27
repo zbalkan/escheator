@@ -72,7 +72,7 @@ Use the distribution's supported SETools packages if the import fails. The appli
 ### Synthetic demonstration (no SELinux or root required)
 
 ```sh
-.venv/bin/python escheator.py --demo --state-dir ./demo-state
+.venv/bin/python src/escheator.py --demo --state-dir ./demo-state
 ```
 
 The example contains read, write and getattr, observes read twice, and advances two synthetic minutes. The report must show 3 inventory grants, 2 not-observed candidates in the completed cycle, 3 pending grants in the new cycle, and 0 confirmed dormant. The synthetic and live database paths are explicitly separated.
@@ -80,7 +80,7 @@ The example contains read, write and getattr, observes read twice, and advances 
 Run the included tests:
 
 ```sh
-.venv/bin/python -m unittest -v
+PYTHONPATH=src .venv/bin/python -m unittest -v
 ```
 
 ### RHEL foreground experiment
@@ -88,7 +88,7 @@ Run the included tests:
 Edit `escheator.toml`, select one or a few concrete approved subject types, and set `retention_period`. A short value such as `"1m"` exercises the countdown quickly but is not evidence that a grant is unnecessary. Keep max_grants bounded and start with a single domain. Select a reviewed, preferably immutable local gadget reference. The runner verifies required local/no-auto-mount options and attempts local metadata inspection; the preflight stops if this is unsupported.
 
 ```sh
-sudo .venv/bin/python escheator.py --live --config escheator.toml --state-dir /var/lib/escheator-lab
+sudo .venv/bin/python src/escheator.py --live --config escheator.toml --state-dir /var/lib/escheator-lab
 ```
 
 This process runs until interrupted. It prints a JSON health summary after each checkpoint. A lab result can be useful before a full retention cycle expires: inspect inventory_count, observed_count, pending_count, malformed record count and coverage state.
@@ -100,7 +100,7 @@ If the prerequisites fail, the service exits nonzero and the state directory's s
 On an approved enforcing RHEL or Fedora lab VM, complete the P0 prerequisite checks, stage the trusted local collector and select one approved concrete subject type in `escheator.toml`. Use the same reviewed Python environment and local Gadget as the foreground experiment. The qualification runner uses temporary, private state and does not change the supplied configuration or any real service database. Run it from the trusted, administrator-owned checkout:
 
 ```sh
-sudo .venv/bin/python qualify_live.py --config escheator.toml --output-dir .
+sudo .venv/bin/python src/qualify_live.py --config escheator.toml --output-dir .
 ```
 
 The controller runs three consecutive phases against the normal approved workload: a full `1m` cycle; the first minute of a separate `2m` cycle followed by a graceful stop; and a restart of the same observer and database to complete the remaining minute. It checks inventory arithmetic, cycle renewal, retained observations, unchanged policy/session identity and the recorded interruption gap. It neither generates traffic nor changes policy, enforcement, audit settings or collector verification. Use normal authorised activity of the chosen domain during the run. The default cooperative deadline is 180 seconds per phase (adjustable from 90 to 900 seconds); a hung kernel or native call can prevent timely shutdown. The runner requests orderly stop and does not override existing security controls. Ctrl+C requests cancellation and exports available evidence when the observer returns.
@@ -109,11 +109,11 @@ The runner creates a single private, UTC-dated `Escheator-Live-Qualification-*.z
 
 Exit zero requires both successful accounting checks and at least one positively observed grant in a completed cycle. Exit nonzero still exports evidence for preflight failure, deadline, accounting failure or no positive observations. Even a successful run remains **audited-only**, not evidence of comprehensive coverage or confirmed dormancy. A systemd-service pilot, a real reboot experiment, and a separate controlled performance comparison remain independent gates.
 
-The qualification controller's fixture tests (`python3 -m unittest -v test_qualify_live`) run without SELinux or root and are included in Fedora-family CI; those tests do not represent live qualification.
+The qualification controller's fixture tests (`PYTHONPATH=src python3 -m unittest -v tests.test_qualify_live`) run without SELinux or root and are included in Fedora-family CI; those tests do not represent live qualification.
 
 ### systemd deployment (after the foreground experiment is qualified)
 
-An example unit is included. Stage the reviewed code and dependencies in an administrator-owned, non-writable executable directory such as /opt/escheator, create its virtual environment there using the same interpreter, install the reviewed configuration at /etc/escheator/escheator.toml, and place the unit at /etc/systemd/system/escheator.service. The installed files, interpreter and unit must be root-owned and not writable by the service's untrusted users. The unit defaults to root for the lab and applies basic systemd restrictions; these restrictions may be incompatible with a particular Gadget local image store or runtime. Qualify the exact unit on your lab host; if it fails, report the failure rather than disabling SELinux or changing security settings. A production-ready least-privilege service policy is deferred.
+An example unit is included. Stage the reviewed code and dependencies in an administrator-owned, non-writable directory such as /opt/escheator, preserving the `src/` directory, create its virtual environment there using the same interpreter, install the reviewed configuration at /etc/escheator/escheator.toml, and place the unit at /etc/systemd/system/escheator.service. The installed files, interpreter and unit must be root-owned and not writable by the service's untrusted users. The unit defaults to root for the lab and applies basic systemd restrictions; these restrictions may be incompatible with a particular Gadget local image store or runtime. Qualify the exact unit on your lab host; if it fails, report the failure rather than disabling SELinux or changing security settings. A production-ready least-privilege service policy is deferred.
 
 Run these separate commands after staging and administrator review:
 
@@ -137,17 +137,17 @@ sudo systemctl stop escheator.service
 
 ## 2. Evidence package
 
-From the same directory containing the application (or use the installed interpreter and script), generate a single dated ZIP of the last atomic report while the service is running:
+From the repository root (or use the installed interpreter and script), generate a single dated ZIP of the last atomic report while the service is running:
 
 ```sh
-sudo .venv/bin/python escheator.py --state-dir /var/lib/escheator --evidence .
+sudo .venv/bin/python src/escheator.py --state-dir /var/lib/escheator --evidence .
 ```
 
 For the foreground experiment use /var/lib/escheator-lab instead, or ./demo-state for the synthetic demo (no sudo needed). The command exports only summary.json and its SHA-256 reference into a new UTC-dated ZIP. It does not open the actively written DuckDB file. When run via sudo it attempts to return the archive to the invoking user. The report contains bounded grant samples, scope and runtime metadata, and may expose security-policy type names. Review before sharing. The separate RHEL P0 experiment suite provides richer per-trial compatibility/performance evidence.
 
 ## 3. Local validation and outstanding tests
 
-The included unit and simulated integration tests cover schema and positive-only decoding, malformed framing, inventory expansion and conditions, configuration validation, canonical minute countdowns, delayed checkpoints, duplicate observations, persistence, legacy state migration, generation reset, restart and reboot handling, gap handling, synchronised synthetic collector shutdown and dated evidence export. The simulated collector emits only fixture NDJSON. See `LOCAL_VALIDATION.md` for dated local results and the Actions runs for current CI results. This is not a real kernel or Gadget test.
+The included unit and simulated integration tests cover schema and positive-only decoding, malformed framing, inventory expansion and conditions, configuration validation, canonical minute countdowns, delayed checkpoints, duplicate observations, persistence, legacy state migration, generation reset, restart and reboot handling, gap handling, synchronised synthetic collector shutdown and dated evidence export. The simulated collector emits only fixture NDJSON. See the Actions runs for current CI results. This is not a real kernel or Gadget test.
 
 RHEL deployment, pinned local Gadget image compatibility, distro SETools version, exact positive-event schema, actual overhead, trace loss, kernel cache-hit coverage and readiness remain unqualified. The current detector never marks a grant dormant. Candidate reporting at the end of a retention cycle is explicitly a list of unobserved permissions within an audited-only subset. Before a production pilot, establish acceptable overhead, rollback and service isolation in a lab; collect production observation only with administrative approval.
 
@@ -174,7 +174,7 @@ containers. The simulated collector tests do not represent real Gadget
 qualification. A dedicated enforcing RHEL or Fedora VM remains necessary for
 live tests. No production deployment is performed by CI.
 
-The real-minute simulation is opt-in locally: `ESCHEATOR_REAL_MINUTE=1 .venv/bin/python -m unittest -v test_escheator.SimulatedObserverTests.test_real_minute_simulated_collector`. CI enables it explicitly.
+The real-minute simulation is opt-in locally: `ESCHEATOR_REAL_MINUTE=1 PYTHONPATH=src .venv/bin/python -m unittest -v tests.test_escheator.SimulatedObserverTests.test_real_minute_simulated_collector`. CI enables it explicitly.
 
 Outside CI, the packaged-policy tests run only if `ESCHEATOR_TEST_POLICY` is set
 to the path of a compatible binary targeted policy. The workflow explicitly
@@ -208,7 +208,7 @@ The guest verifies the actual SSH listener type and uses a narrowly scoped audit
 
 ## Local control interface
 
-The local control interface is read-only and uses a versioned newline-delimited JSON protocol over a Unix socket. Behavioural contracts are covered by `test_control.py` and the live qualification tests. Install `control.py` and `escheatorctl.py` alongside `escheator.py` in the trusted application directory. The systemd unit creates `/run/escheator` with mode 0700 and exposes its private control socket after the initial committed snapshot. Invoke the CLI with `sudo /opt/escheator/.venv/bin/python /opt/escheator/escheatorctl.py status` (or install a root-owned executable wrapper named `escheatorctl`). `inventory`, `activity`, `pending` and `review` support exact filters, `--limit`, and `--offset`; `health`, `config`, `version` and `export` report committed data. `--json` after a command selects compact JSON. Use `systemctl` for lifecycle management. No policy mutation is exposed. A manual foreground invocation may opt in with `--control-socket /path/to/private/control.sock`; the parent must already exist and be daemon-owned with mode 0700. Remove stale endpoints only after confirming that the corresponding daemon is stopped. Each list page reads committed state independently (default 100, maximum 256 entries); pages may change between checkpoints. `review` lists previously unobserved grants, not confirmed dormant privileges. The socket is owner-only (0600), with at most eight active peers, a 4 KiB request limit, a 1 MiB response limit and a five-second peer lifetime. The CLI fails if the daemon is unavailable; JSON export is to stdout, while the existing evidence ZIP command remains separate. Live CI exercises the CLI in each observer phase using `qualify_live.py --control-check`.
+The local control interface is read-only and uses a versioned newline-delimited JSON protocol over a Unix socket. Behavioural contracts are covered by `tests/test_control.py` and the live qualification tests. Install `control.py` and `escheatorctl.py` alongside `escheator.py` in the trusted `src/` application directory. The systemd unit creates `/run/escheator` with mode 0700 and exposes its private control socket after the initial committed snapshot. Invoke the CLI with `sudo /opt/escheator/.venv/bin/python /opt/escheator/src/escheatorctl.py status` (or install a root-owned executable wrapper named `escheatorctl`). `inventory`, `activity`, `pending` and `review` support exact filters, `--limit`, and `--offset`; `health`, `config`, `version` and `export` report committed data. `--json` after a command selects compact JSON. Use `systemctl` for lifecycle management. No policy mutation is exposed. A manual foreground invocation may opt in with `--control-socket /path/to/private/control.sock`; the parent must already exist and be daemon-owned with mode 0700. Remove stale endpoints only after confirming that the corresponding daemon is stopped. Each list page reads committed state independently (default 100, maximum 256 entries); pages may change between checkpoints. `review` lists previously unobserved grants, not confirmed dormant privileges. The socket is owner-only (0600), with at most eight active peers, a 4 KiB request limit, a 1 MiB response limit and a five-second peer lifetime. The CLI fails if the daemon is unavailable; JSON export is to stdout, while the existing evidence ZIP command remains separate. Live CI exercises the CLI in each observer phase using `src/qualify_live.py --control-check`.
 
 ### Audited versus ordinary telemetry experiment
 

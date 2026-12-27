@@ -1,6 +1,6 @@
 """Executable specification: controlled audited/non-audited observation experiment."""
 import unittest
-from test_escheator import event
+from tests.test_escheator import event
 
 
 class TelemetryExperimentTests(unittest.TestCase):
@@ -9,7 +9,7 @@ class TelemetryExperimentTests(unittest.TestCase):
         import subprocess
         import tempfile
         from pathlib import Path
-        script = Path(__file__).resolve().parent / 'ci/vm-guest-step.sh'
+        script = Path(__file__).resolve().parents[1] / 'ci/vm-guest-step.sh'
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             vm = root / 'escheator-live-vm'

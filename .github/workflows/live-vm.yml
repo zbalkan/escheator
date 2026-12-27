@@ -2,11 +2,14 @@ name: Live SELinux VM qualification
 
 on:
   push:
-    branches: [test/live-vm-ci, feat/escheatorctl, test/telemetry-coverage, test/collector-contract]
+    branches: [test/live-vm-ci, feat/escheatorctl, test/telemetry-coverage, test/collector-contract, refactor/repository-layout]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  PYTHONPATH: ./src
 
 concurrency:
   group: live-${{ github.ref }}
@@ -29,7 +32,7 @@ jobs:
             bash -n "$script"
           done
       - name: Test controller and evidence reviewer
-        run: python3 -W error::ResourceWarning -m unittest -v test_qualify_live test_ci_report test_telemetry_experiment test_collector_contract
+        run: python3 -W error::ResourceWarning -m unittest -v tests.test_qualify_live tests.test_ci_report tests.test_telemetry_experiment tests.test_collector_contract
 
   database:
     name: Native DuckDB preflight
@@ -45,7 +48,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/escheator-preflight"
           "$RUNNER_TEMP/escheator-preflight/bin/python" -m pip install -r requirements.txt
       - name: Run real in-memory accounting and persistence tests
-        run: $RUNNER_TEMP/escheator-preflight/bin/python -W error::ResourceWarning -m unittest -v test_escheator.MemoryStoreTests test_escheator.PersistenceTests test_specification
+        run: $RUNNER_TEMP/escheator-preflight/bin/python -W error::ResourceWarning -m unittest -v tests.test_escheator.MemoryStoreTests tests.test_escheator.PersistenceTests tests.test_specification
 
   live:
     name: Fedora 44 enforcing guest

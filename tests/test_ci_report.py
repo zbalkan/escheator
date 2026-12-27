@@ -11,7 +11,7 @@ import zipfile
 
 from ci.report_qualification import load_archive, main, review
 from qualify_live import evaluate, write_evidence
-from test_qualify_live import fixtures
+from tests.test_qualify_live import fixtures
 
 
 def report(phases):

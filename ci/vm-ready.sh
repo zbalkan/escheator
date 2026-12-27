@@ -14,6 +14,6 @@ sshvm true
 sshvm 'timeout 300 cloud-init status --wait'
 sshvm 'hostname -s; uname -r; getenforce; test "$(hostname -s)" = escheator-ci && test "$(getenforce)" = Enforcing'
 sshvm 'mkdir -p ~/escheator-ci/guest'
-scpvm escheator.py control.py escheatorctl.py qualify_live.py requirements.txt ci/audit_evidence.py ci/telemetry_experiment.py fedora@127.0.0.1:escheator-ci/
+scpvm src/escheator.py src/control.py src/escheatorctl.py src/qualify_live.py requirements.txt ci/audit_evidence.py ci/telemetry_experiment.py fedora@127.0.0.1:escheator-ci/
 scpvm ci/guest/*.sh fedora@127.0.0.1:escheator-ci/guest/
 finish_step 03-readiness

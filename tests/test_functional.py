@@ -11,9 +11,9 @@ import unittest
 import zipfile
 
 from escheator import Grant, Store, Tracker, positive_grants, load_config
-from test_escheator import event, G, H, J
+from tests.test_escheator import event, G, H, J
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]
 
 
 class ExtendedUnitTests(unittest.TestCase):
@@ -60,7 +60,7 @@ class PublicCLITests(unittest.TestCase):
         self.temp.cleanup()
 
     def cli(self, *args):
-        return subprocess.run([sys.executable, str(HERE / "escheator.py"),
+        return subprocess.run([sys.executable, str(HERE / "src" / "escheator.py"),
                            "--state-dir", str(self.state), *map(str, args)],
                           cwd=self.root, capture_output=True, text=True, timeout=60)
 
