@@ -1,0 +1,82 @@
+name: Experiment E08 - accounting performance
+on:
+  push:
+    branches: [experiment/accounting-performance]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ${{ matrix.name }} synthetic userspace benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Fedora 44
+            image: fedora:44
+          - name: CentOS Stream 9
+            image: quay.io/centos/centos:stream9
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONPATH: ./src
+    steps:
+      - name: Install runtime dependencies
+        run: dnf -y --setopt=install_weak_deps=False install git python3 python3-pip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare isolated Python environment
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -c 'import sys, duckdb; print(sys.version, duckdb.__version__)'
+          uname -a
+          grep -m1 'model name' /proc/cpuinfo || true
+      - name: Validate benchmark accounting
+        run: |
+          export PYTHONPATH="$PWD/src"
+          cd experiments/accounting-performance
+          ../../.venv/bin/python -W error::ResourceWarning -m unittest -v test_benchmark
+      - name: Benchmark 10,000 grants
+        run: |
+          mkdir -p performance-evidence
+          set -o pipefail
+          for rep in 1 2 3; do
+            for pattern in hot distinct; do
+              echo "inventory=10000 pattern=$pattern repeat=$rep"
+              .venv/bin/python experiments/accounting-performance/benchmark.py --inventory 10000 --records 100000 --pattern "$pattern" | tee -a performance-evidence/results.ndjson
+            done
+          done
+      - name: Benchmark 100,000 grants
+        run: |
+          set -o pipefail
+          for rep in 1 2 3; do
+            for pattern in hot distinct; do
+              echo "inventory=100000 pattern=$pattern repeat=$rep"
+              .venv/bin/python experiments/accounting-performance/benchmark.py --inventory 100000 --records 100000 --pattern "$pattern" | tee -a performance-evidence/results.ndjson
+            done
+          done
+      - name: Benchmark 250,000 grants
+        run: |
+          set -o pipefail
+          for rep in 1 2 3; do
+            for pattern in hot distinct; do
+              echo "inventory=250000 pattern=$pattern repeat=$rep"
+              .venv/bin/python experiments/accounting-performance/benchmark.py --inventory 250000 --records 100000 --pattern "$pattern" | tee -a performance-evidence/results.ndjson
+            done
+          done
+      - name: Retain raw measurements
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: accounting-performance-${{ matrix.name }}
+          path: performance-evidence/results.ndjson
+          if-no-files-found: warn
+          retention-days: 7
