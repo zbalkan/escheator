@@ -1,0 +1,64 @@
+name: Experiment E04 - pre-existing authorisation
+on:
+  push:
+    branches: [experiment/preexisting-authorisation]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    name: Evidence contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate scripts and report
+        run: |
+          bash -n ci/vm-preexisting-authorisation.sh
+          bash -n experiments/preexisting-authorisation/guest.sh
+          cc -std=c11 -Wall -Wextra -Werror experiments/preexisting-authorisation/workload.c -o /tmp/escheator-e04-workload
+          cd experiments/preexisting-authorisation
+          python3 -m unittest -v test_review
+
+  guest:
+    name: Enforcing Fedora guest
+    needs: contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install VM tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils openssh-client curl gnupg
+      - name: Verify pinned image
+        run: bash ci/vm-image.sh
+      - name: Boot disposable guest
+        run: bash ci/vm-boot.sh
+      - name: Check readiness and enforcement
+        run: bash ci/vm-ready.sh
+      - name: Compare pre-existing and newly opened descriptors
+        run: bash ci/vm-preexisting-authorisation.sh
+      - name: Review aggregate evidence
+        run: |
+          set -o pipefail
+          python3 experiments/preexisting-authorisation/review.py live-vm-evidence/04-preexisting-authorisation.log | tee live-vm-evidence/preexisting-authorisation-report.json
+      - name: Verify final enforcement
+        if: always()
+        run: bash ci/vm-evidence.sh
+      - name: Stop disposable VM
+        if: always()
+        run: bash ci/vm-cleanup.sh
+      - name: Retain evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: preexisting-authorisation-witnesses
+          path: live-vm-evidence/
+          if-no-files-found: warn
+          retention-days: 7
