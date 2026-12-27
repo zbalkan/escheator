@@ -1,0 +1,56 @@
+name: Experiment E05 - offline domain mode
+on:
+  push:
+    branches: [experiment/domain-mode]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    name: ${{ matrix.name }} offline mode contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Fedora 44
+            image: fedora:44
+          - name: CentOS Stream 9
+            image: quay.io/centos/centos:stream9
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONPATH: ./src
+    steps:
+      - name: Install offline policy inspection tools
+        run: dnf -y --setopt=install_weak_deps=False install git python3 python3-setools checkpolicy
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile synthetic policy without loading it
+        run: |
+          mkdir -p mode-evidence
+          checkpolicy -o mode-evidence/fixture.policy experiments/domain-mode/fixture.conf
+          test -s mode-evidence/fixture.policy
+          sha256sum mode-evidence/fixture.policy
+          rpm -q python3-setools checkpolicy
+      - name: Compare domain modes and positive evidence
+        run: |
+          set -o pipefail
+          export ESCHEATOR_E05_POLICY="$PWD/mode-evidence/fixture.policy"
+          export PYTHONPATH="$PWD/src"
+          cd experiments/domain-mode
+          python3 -m unittest -v test_mode 2>&1 | tee ../../mode-evidence/contracts.log
+      - name: Retain evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: domain-mode-${{ matrix.name }}
+          path: mode-evidence/contracts.log
+          if-no-files-found: warn
+          retention-days: 7
