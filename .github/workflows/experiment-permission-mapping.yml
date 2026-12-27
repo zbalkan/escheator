@@ -33,7 +33,10 @@ jobs:
       HEADER_SHA256: ${{ matrix.sha256 }}
     steps:
       - name: Install offline inspection dependencies
-        run: dnf -y --setopt=install_weak_deps=False install git gcc glibc-devel kernel-headers libsepol-devel secilc selinux-policy-targeted python3 curl
+        run: dnf -y --setopt=install_weak_deps=False install git gcc glibc-devel kernel-headers libsepol-devel checkpolicy selinux-policy-targeted python3 curl
+      - name: Install CIL fixture compiler on Fedora
+        if: matrix.name == 'Fedora 44'
+        run: dnf -y --setopt=install_weak_deps=False install secilc
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -46,7 +49,7 @@ jobs:
           curl --fail --location --retry 3 --connect-timeout 20 --max-time 120 --proto '=https' --proto-redir '=https' "https://raw.githubusercontent.com/torvalds/linux/$UPSTREAM_TAG/security/selinux/include/classmap.h" -o mapping-evidence/classmap.h
           printf '%s  %s\n' "$HEADER_SHA256" mapping-evidence/classmap.h | sha256sum --check
           printf 'Offline upstream reference: %s\n' "$UPSTREAM_TAG"
-          rpm -q libsepol-devel secilc selinux-policy-targeted kernel-headers
+          rpm -q libsepol-devel checkpolicy selinux-policy-targeted kernel-headers
       - name: Build offline extractors
         run: |
           cc -std=gnu11 -Wall -Wextra -Werror experiments/permission-mapping/dump_policy.c -lsepol -o mapping-evidence/dump-policy
@@ -54,7 +57,11 @@ jobs:
           mapping-evidence/dump-kernel > mapping-evidence/kernel.tsv
       - name: Demonstrate mismatch using compiled fixture
         run: |
-          secilc experiments/permission-mapping/reordered.cil -o mapping-evidence/fixture.policy -f mapping-evidence/fixture-contexts
+          if command -v secilc >/dev/null; then
+            secilc experiments/permission-mapping/reordered.cil -o mapping-evidence/fixture.policy -f mapping-evidence/fixture-contexts
+          else
+            checkpolicy -o mapping-evidence/fixture.policy experiments/permission-mapping/reordered.conf
+          fi
           mapping-evidence/dump-policy mapping-evidence/fixture.policy > mapping-evidence/fixture.tsv
           python3 experiments/permission-mapping/compare.py mapping-evidence/kernel.tsv mapping-evidence/fixture.tsv --require-mismatch | tee mapping-evidence/fixture-report.json
       - name: Compare packaged distribution policy
