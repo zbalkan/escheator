@@ -70,7 +70,20 @@ class TelemetryExperimentTests(unittest.TestCase):
     @staticmethod
     def window(name, audit, gadget, *, successful=12, invalid=0, policy_verified=True):
         return {'name': name, 'attempted': 12, 'successful': successful, 'audit_accept': audit,
-                'gadget_accept': gadget, 'invalid': invalid, 'policy_verified': policy_verified}
+                'gadget_accept': gadget, 'invalid': invalid, 'policy_verified': policy_verified,
+                'audit_lost_delta': 0}
+
+    def test_independent_audit_loss_is_required_even_if_policy_verified(self):
+        from ci.telemetry_experiment import evaluate
+        w = self.window
+        for loss in (1, -1, None, False, '0', 0.0):
+            with self.subTest(loss=loss):
+                rows = [w('audited_before',12,12),w('ordinary',0,0),w('audited_after',12,12)]
+                rows[1]['audit_lost_delta'] = loss
+                self.assertFalse(evaluate(rows)['experiment_valid'])
+        rows = [w('audited_before',12,12),w('ordinary',0,0),w('audited_after',12,12)]
+        del rows[1]['audit_lost_delta']
+        self.assertFalse(evaluate(rows)['experiment_valid'])
 
     def test_distinguish_audit_visibility_and_delivery(self):
         from ci.telemetry_experiment import evaluate

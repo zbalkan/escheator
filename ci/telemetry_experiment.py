@@ -58,7 +58,9 @@ def audit_since(path, mark):
 def evaluate(windows):
     valid = (tuple(w.get('name') for w in windows) == NAMES
              and all(w.get('attempted') == COUNT and w.get('successful') == COUNT
-                     and w.get('invalid') == 0 and w.get('policy_verified') is True
+                     and type(w.get('invalid')) is int and w['invalid'] == 0
+                     and type(w.get('audit_lost_delta')) is int and w['audit_lost_delta'] == 0
+                     and w.get('policy_verified') is True
                      and type(w.get('audit_accept')) is int and 0 <= w['audit_accept'] <= COUNT
                      and type(w.get('gadget_accept')) is int and w['gadget_accept'] >= 0
                      for w in windows)
