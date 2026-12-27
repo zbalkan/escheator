@@ -1,0 +1,74 @@
+name: Experiment E01 - offline permission mapping
+on:
+  push:
+    branches: [experiment/permission-mapping]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  mapping:
+    name: ${{ matrix.name }} offline policy mapping
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Fedora 44
+            image: fedora:44
+            upstream: v6.19
+            sha256: 05f4bb4b1f8b69c2141945234a69bb9c2b4338131479d735a17cf1f40d676ff3
+          - name: CentOS Stream 9
+            image: quay.io/centos/centos:stream9
+            upstream: v6.12
+            sha256: e150546ef575faea24f4c3f97e611e5e4ebb8ba954de8b281aa6b955e32991f5
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      UPSTREAM_TAG: ${{ matrix.upstream }}
+      HEADER_SHA256: ${{ matrix.sha256 }}
+    steps:
+      - name: Install offline inspection dependencies
+        run: dnf -y --setopt=install_weak_deps=False install git gcc glibc-devel kernel-headers libsepol-devel secilc selinux-policy-targeted python3 curl
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run mapping comparison contracts
+        working-directory: experiments/permission-mapping
+        run: python3 -m unittest -v test_compare
+      - name: Verify pinned upstream reference header
+        run: |
+          mkdir -p mapping-evidence
+          curl --fail --location --retry 3 --connect-timeout 20 --max-time 120 --proto '=https' --proto-redir '=https' "https://raw.githubusercontent.com/torvalds/linux/$UPSTREAM_TAG/security/selinux/include/classmap.h" -o mapping-evidence/classmap.h
+          printf '%s  %s\n' "$HEADER_SHA256" mapping-evidence/classmap.h | sha256sum --check
+          printf 'Offline upstream reference: %s\n' "$UPSTREAM_TAG"
+          rpm -q libsepol-devel secilc selinux-policy-targeted kernel-headers
+      - name: Build offline extractors
+        run: |
+          cc -std=gnu11 -Wall -Wextra -Werror experiments/permission-mapping/dump_policy.c -lsepol -o mapping-evidence/dump-policy
+          cc -std=gnu11 -Wall -Wextra -Werror -Wno-missing-field-initializers -I mapping-evidence experiments/permission-mapping/dump_kernel.c -o mapping-evidence/dump-kernel
+          mapping-evidence/dump-kernel > mapping-evidence/kernel.tsv
+      - name: Demonstrate mismatch using compiled fixture
+        run: |
+          secilc experiments/permission-mapping/reordered.cil -o mapping-evidence/fixture.policy -f mapping-evidence/fixture-contexts
+          mapping-evidence/dump-policy mapping-evidence/fixture.policy > mapping-evidence/fixture.tsv
+          python3 experiments/permission-mapping/compare.py mapping-evidence/kernel.tsv mapping-evidence/fixture.tsv --require-mismatch | tee mapping-evidence/fixture-report.json
+      - name: Compare packaged distribution policy
+        run: |
+          policy="$(find /etc/selinux/targeted/policy -maxdepth 1 -name 'policy.*' -type f | sort -V | tail -n 1)"
+          test -r "$policy"
+          sha256sum "$policy"
+          mapping-evidence/dump-policy "$policy" > mapping-evidence/distribution.tsv
+          python3 experiments/permission-mapping/compare.py mapping-evidence/kernel.tsv mapping-evidence/distribution.tsv | tee mapping-evidence/distribution-report.json
+      - name: Preserve bounded reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: permission-mapping-${{ matrix.name }}
+          path: mapping-evidence/*-report.json
+          if-no-files-found: warn
+          retention-days: 7
