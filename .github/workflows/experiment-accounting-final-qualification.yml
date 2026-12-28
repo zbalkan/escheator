@@ -1,0 +1,93 @@
+name: Experiment E12 - final accounting qualification
+on:
+  push:
+    branches: [experiment/accounting-final-qualification]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ${{ matrix.name }} synthetic userspace benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Fedora 44
+            image: fedora:44
+          - name: CentOS Stream 9
+            image: quay.io/centos/centos:stream9
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONPATH: ./src
+    steps:
+      - name: Install runtime dependencies
+        run: dnf -y --setopt=install_weak_deps=False install git python3 python3-pip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare isolated Python environment
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -c 'import sys, duckdb; print(sys.version, duckdb.__version__)'
+          uname -a
+          grep -m1 'model name' /proc/cpuinfo || true
+      - name: Materialise frozen baseline
+        run: |
+          mkdir -p "$RUNNER_TEMP/escheator-baseline"
+          git show 6352d7e53d6100d8d639bd24fc9f737b8ef2d0d4:src/escheator.py > "$RUNNER_TEMP/escheator-baseline/escheator.py"
+          cmp "$RUNNER_TEMP/escheator-baseline/escheator.py" src/escheator.py && exit 1 || test "$?" -eq 1
+      - name: Red - new batch failure contract detects baseline
+        run: |
+          set +e
+          PYTHONPATH="$RUNNER_TEMP/escheator-baseline" .venv/bin/python -W error::ResourceWarning -m unittest -v tests.test_escheator.MemoryStoreTests.test_bulk_checkpoint_rolls_back_after_first_write > "$RUNNER_TEMP/red.log" 2>&1
+          rc=$?
+          set -e
+          cat "$RUNNER_TEMP/red.log"
+          test "$rc" -eq 1
+          grep -F 'AssertionError: RuntimeError not raised' "$RUNNER_TEMP/red.log"
+      - name: Green - actual candidate accounting contracts
+        run: .venv/bin/python -W error::ResourceWarning -m unittest -v tests.test_escheator.MemoryStoreTests tests.test_escheator.PersistenceTests tests.test_specification
+      - name: Verify database upgrade and reopen with baseline
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/escheator-baseline" .venv/bin/python experiments/accounting-final/compatibility.py "$RUNNER_TEMP/upgrade.duckdb" create
+          .venv/bin/python experiments/accounting-final/compatibility.py "$RUNNER_TEMP/upgrade.duckdb" upgrade
+          PYTHONPATH="$RUNNER_TEMP/escheator-baseline" .venv/bin/python experiments/accounting-final/compatibility.py "$RUNNER_TEMP/upgrade.duckdb" reopen
+      - name: Measure both production implementations
+        run: |
+          mkdir -p performance-evidence
+          set -o pipefail
+          for rep in 1 2 3; do
+            implementations=(baseline candidate)
+            if (( rep % 2 == 0 )); then implementations=(candidate baseline); fi
+            for pattern in hot distinct; do
+              for implementation in "${implementations[@]}"; do
+                source="$PWD/src"
+                if [[ "$implementation" == baseline ]]; then source="$RUNNER_TEMP/escheator-baseline"; fi
+                PYTHONPATH="$source" .venv/bin/python experiments/accounting-final/compare.py --implementation "$implementation" --pattern "$pattern" --repeat "$rep" | tee -a performance-evidence/results.ndjson
+              done
+            done
+          done
+      - name: Sustained actual production candidate
+        run: |
+          set -o pipefail
+          .venv/bin/python experiments/accounting-final/sustained_benchmark.py --inventory 250000 --rounds 4 --batch-rows 16384 | tee performance-evidence/sustained.ndjson
+      - name: Verify complete measurements
+        run: |
+          .venv/bin/python -c 'import json; rows = [json.loads(line) for line in open("performance-evidence/results.ndjson")]; keys = {(r["implementation"],r["pattern"],r["repeat"]) for r in rows}; expected = {(s,p,i) for s in ("baseline","candidate") for p in ("hot","distinct") for i in (1,2,3)}; assert len(rows)==len(keys)==12 and keys==expected; assert all(r["received"]==100000 and r["inventory"]==250000 and r["observed"]==r["expected_observed"] and not r["coverage_qualified"] for r in rows); sustained = [json.loads(line) for line in open("performance-evidence/sustained.ndjson")]; assert [r["kind"] for r in sustained]==["initial"]+["cycle"]*12+["closed"] and [r["observed"] for r in sustained[1:-1]]==[1,100000,250000]*4 and all(not r["coverage_qualified"] for r in sustained); print("12 paired-workload measurements; 12 complete retention cycles")'
+      - name: Retain raw measurements
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: accounting-final-${{ matrix.name }}
+          path: performance-evidence/
+          if-no-files-found: warn
+          retention-days: 7
