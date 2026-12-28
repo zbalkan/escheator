@@ -246,13 +246,54 @@ class MemoryStoreTests(unittest.TestCase):
         self.assertEqual(self.store.state()["remaining"],2)
         self.assertEqual(set(self.store.pending()),{G,J})
     def test_multi_chunk_batch(self):
-        grants={Grant("source_t","target_"+str(i)+"_t","file","read") for i in range(9000)}
-        self.store.initialise("large",grants,2)
-        pending=self.store.pending()
-        self.assertEqual(len(pending),9000)
-        self.store.commit(list(pending.values())[:8500])
-        self.assertEqual(self.store.summary()["observed_count"],8500)
-        self.assertEqual(len(self.store.pending()),500)
+        grants = {Grant("source_t", f"target_{i}_t", "file", "read") for i in range(33000)}
+        self.store.initialise("large", grants, 2)
+        pending = self.store.pending()
+        self.assertEqual(len(pending), 33000)
+        ids = sorted(pending.values())
+        observed = set(ids[:32769])
+        self.store.commit(ids[:32769] + [ids[0], ids[16384], 999999])
+        self.assertEqual(self.store.summary()["observed_count"], 32769)
+        self.assertEqual(self.store.pending(), {g: i for g, i in pending.items() if i not in observed})
+        self.assertTrue(self.store.commit([], minutes=2))
+        self.assertEqual(self.store.summary()["last_review_count"], 231)
+        self.assertEqual(self.store.pending(), pending)
+
+    def test_bulk_checkpoint_rolls_back_after_first_write(self):
+        grants = {Grant("source_t", f"target_{i}_t", "file", "read") for i in range(16385)}
+        self.store.initialise("large", grants, 2)
+        tracker = Tracker(self.store)
+        # Supply all known IDs, just as first observations do; retry the same dirty list.
+        tracker.dirty = sorted(tracker.pending.values())
+        tracker.pending.clear()
+        before = self.store.summary()
+        real_db = self.store.db
+
+        class FailSecondBatch:
+            calls = 0
+
+            def __getattr__(self, key):
+                return getattr(real_db, key)
+
+            def read_csv(self, *args, **kwargs):
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("fixture observation batch failure")
+                return real_db.read_csv(*args, **kwargs)
+
+        with patch.object(self.store, "db", FailSecondBatch()):
+            with self.assertRaisesRegex(RuntimeError, "fixture observation batch failure"):
+                tracker.flush(minutes=1)
+        self.assertEqual(self.store.summary(), before)
+        self.assertEqual(len(self.store.pending()), len(grants))
+        self.assertEqual(len(tracker.dirty), len(grants))
+        self.assertFalse(tracker.flush(minutes=1))
+        self.assertEqual(self.store.summary()["observed_count"], len(grants))
+        self.assertEqual(self.store.state()["remaining"], 1)
+        self.assertEqual(tracker.dirty, [])
+        self.assertTrue(tracker.flush(minutes=1))
+        self.assertEqual(self.store.summary()["last_review_count"], 0)
+        self.assertEqual(set(tracker.pending), grants)
 
     def test_bulk_replacement_rolls_back_after_first_insert(self):
         tracker = Tracker(self.store)

@@ -175,6 +175,9 @@ class CohortContractTests(unittest.TestCase):
         real_db = store.db
 
         class FailingReview:
+            def __getattr__(self, key):
+                return getattr(real_db, key)
+
             def execute(self, sql, *args):
                 # A single injected failure after the real observed-row update.
                 if sql.startswith('INSERT INTO last_review '):
