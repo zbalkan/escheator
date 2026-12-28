@@ -52,7 +52,7 @@ def measure(fn):
                     "cpu_ms": (time.process_time_ns() - cpu) / 1e6}
 
 
-def run(inventory_size, records, pattern, checkpoint_bytes=1 << 20):
+def run(inventory_size, records, pattern, checkpoint_bytes=1 << 20, *, store_factory=Store):
     import duckdb
 
     if not 1 <= inventory_size <= 250000 or not 1 <= records <= 500000:
@@ -71,7 +71,7 @@ def run(inventory_size, records, pattern, checkpoint_bytes=1 << 20):
         input_bytes = fixture.stat().st_size
         grants = {grant(i) for i in range(inventory_size)}
         db_path = root / "state.duckdb"
-        store, opening = measure(lambda: Store(db_path))
+        store, opening = measure(lambda: store_factory(db_path))
         try:
             changed, initialise = measure(lambda: store.initialise("benchmark", grants, 1))
             if not changed:
