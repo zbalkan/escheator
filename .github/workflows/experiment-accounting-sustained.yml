@@ -1,0 +1,64 @@
+name: Experiment E11 - sustained accounting
+on:
+  push:
+    branches: [experiment/accounting-sustained]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ${{ matrix.name }} synthetic userspace benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Fedora 44
+            image: fedora:44
+          - name: CentOS Stream 9
+            image: quay.io/centos/centos:stream9
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONPATH: ./src
+    steps:
+      - name: Install runtime dependencies
+        run: dnf -y --setopt=install_weak_deps=False install git python3 python3-pip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare isolated Python environment
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -c 'import sys, duckdb; print(sys.version, duckdb.__version__)'
+          uname -a
+          grep -m1 'model name' /proc/cpuinfo || true
+      - name: Validate benchmark accounting
+        run: |
+          export PYTHONPATH="$PWD/src"
+          cd experiments/accounting-performance
+          ../../.venv/bin/python -W error::ResourceWarning -m unittest -v test_benchmark test_write_variants test_batch_sizes test_sustained_benchmark
+      - name: Run four hot, distinct and full-inventory cycles per batch size
+        run: |
+          mkdir -p performance-evidence
+          set -o pipefail
+          for batch in 4096 16384; do
+            .venv/bin/python experiments/accounting-performance/sustained_benchmark.py --inventory 250000 --rounds 4 --batch-rows "$batch" | tee -a performance-evidence/results.ndjson
+          done
+      - name: Check both complete sustained runs
+        run: |
+          .venv/bin/python -c 'import json; rows = [json.loads(line) for line in open("performance-evidence/results.ndjson")]; assert len(rows)==28; assert all(r["inventory"]==250000 and not r["coverage_qualified"] for r in rows); groups = [[r for r in rows if r["batch_rows"]==b] for b in (4096,16384)]; assert all([r["kind"] for r in g]==["initial"]+["cycle"]*12+["closed"] for g in groups); assert all([r["cycle"] for r in g[1:-1]]==list(range(1,13)) and [r["observed"] for r in g[1:-1]]==[1,100000,250000]*4 and [r["review_count"] for r in g[1:-1]]==[249999,150000,0]*4 for g in groups); print("24 complete, correct retention cycles")'
+      - name: Retain raw measurements
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: accounting-sustained-${{ matrix.name }}
+          path: performance-evidence/results.ndjson
+          if-no-files-found: warn
+          retention-days: 7
