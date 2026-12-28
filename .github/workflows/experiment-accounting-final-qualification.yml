@@ -43,8 +43,10 @@ jobs:
       - name: Materialise frozen baseline
         run: |
           mkdir -p "$RUNNER_TEMP/escheator-baseline"
-          git show 6352d7e53d6100d8d639bd24fc9f737b8ef2d0d4:src/escheator.py > "$RUNNER_TEMP/escheator-baseline/escheator.py"
-          cmp "$RUNNER_TEMP/escheator-baseline/escheator.py" src/escheator.py && exit 1 || test "$?" -eq 1
+          # Checkout's temporary Git configuration is not inherited by run steps.
+          # Trust only the checked-out workspace for this read-only command.
+          git -c safe.directory="$PWD" show 6352d7e53d6100d8d639bd24fc9f737b8ef2d0d4:src/escheator.py > "$RUNNER_TEMP/escheator-baseline/escheator.py"
+          .venv/bin/python -c 'from pathlib import Path; import sys; baseline = Path(sys.argv[1]).read_bytes(); assert baseline and baseline != Path("src/escheator.py").read_bytes(), "baseline missing or identical to candidate"' "$RUNNER_TEMP/escheator-baseline/escheator.py"
       - name: Red - new batch failure contract detects baseline
         run: |
           set +e
