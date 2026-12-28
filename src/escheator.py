@@ -294,6 +294,7 @@ class Store:
         self.db.execute("ALTER TABLE cycle_state ADD COLUMN IF NOT EXISTS policyload BIGINT")
         self.db.execute("CREATE TABLE IF NOT EXISTS inventory(id INTEGER PRIMARY KEY, source_type VARCHAR NOT NULL, target_type VARCHAR NOT NULL, object_class VARCHAR NOT NULL, permission VARCHAR NOT NULL, observed BOOLEAN NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS last_review(id INTEGER PRIMARY KEY)")
+        self.db.execute("CREATE TEMP TABLE staged_ids(id INTEGER)")
 
     def close(self):
         self.db.close()
@@ -362,8 +363,19 @@ class Store:
             raise ValueError("elapsed minutes must be a non-negative integer")
         self.db.execute("BEGIN")
         try:
-            for i in range(0, len(ids), 4096):
-                self.db.execute("UPDATE inventory SET observed=true WHERE id IN (SELECT unnest(?::INTEGER[]))", [ids[i:i+4096]])
+            # Bounded native CSV staging avoids expensive Python-list binding.
+            # Staging and all durable updates share this transaction.
+            for i in range(0, len(ids), 16384):
+                self.db.execute("DELETE FROM staged_ids")
+                with os.fdopen(os.memfd_create("escheator-stage", os.MFD_CLOEXEC),
+                               "w+", encoding="utf-8", newline="") as batch:
+                    csv.writer(batch, lineterminator="\n").writerows(
+                        (row_id,) for row_id in ids[i:i+16384])
+                    batch.flush()
+                    batch.seek(0)
+                    self.db.read_csv(f"/proc/self/fd/{batch.fileno()}", header=False, sep=",",
+                                     dtype=["INTEGER"], parallel=False).insert_into("staged_ids")
+                self.db.execute("UPDATE inventory SET observed=true WHERE id IN (SELECT id FROM staged_ids)")
             if gap:
                 self.db.execute("UPDATE cycle_state SET gaps=gaps+1")
             completed = False
