@@ -81,8 +81,10 @@ def run(inventory_size, records, pattern, checkpoint_bytes=1 << 20, *, store_fac
             framer = Framer()
             flushes = []
             chunks = []
+            dirty_counts = []
 
             def flush():
+                dirty_counts.append(len(tracker.dirty))
                 _, timing = measure(tracker.flush)
                 flushes.append(timing)
 
@@ -140,6 +142,7 @@ def run(inventory_size, records, pattern, checkpoint_bytes=1 << 20, *, store_fac
                        "renewal": renewal, "renewal_report": renewal_report, "close": closing},
             "records_per_second": records / (ingestion["wall_ms"] / 1000),
             "checkpoint_bytes": checkpoint_bytes, "checkpoint_count": len(flushes),
+            "peak_dirty_ids": max(dirty_counts, default=0),
             "checkpoint_total_wall_ms": sum(f["wall_ms"] for f in flushes),
             "checkpoint_total_cpu_ms": sum(f["cpu_ms"] for f in flushes),
             "checkpoint_p95_wall_ms": percentile([f["wall_ms"] for f in flushes], .95),

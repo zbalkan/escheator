@@ -9,8 +9,11 @@ STRATEGIES = ("baseline", "staged-update", "observed-table", "staged-observed")
 
 
 class VariantStore(Store):
-    def __init__(self, path, *, separate, staged):
+    def __init__(self, path, *, separate, staged, batch_rows=4096):
+        if type(batch_rows) is not int or not 1 <= batch_rows <= 16384:
+            raise ValueError("invalid experimental batch size")
         super().__init__(path)
+        self.batch_rows = batch_rows
         self.separate = separate
         self.staged = staged
         if separate:
@@ -97,8 +100,8 @@ class VariantStore(Store):
             raise ValueError("elapsed minutes must be a non-negative integer")
         self.db.execute("BEGIN")
         try:
-            for i in range(0, len(ids), 4096):
-                self._write_ids(ids[i:i+4096])
+            for i in range(0, len(ids), self.batch_rows):
+                self._write_ids(ids[i:i+self.batch_rows])
             if gap:
                 self.db.execute("UPDATE cycle_state SET gaps=gaps+1")
             completed = False
